@@ -3,19 +3,54 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Policy Assistant</title>
+    <title>Sankalp Claims Desk</title>
     <link rel="stylesheet" href="/public/style.css" />
   </head>
   <body>
+    <header class="top">
+      <div class="top-inner">
+        <span class="brand">Sankalp pilot</span>
+        <nav class="tabs" role="tablist" aria-label="Flows">
+          <button class="tab is-active" role="tab" aria-selected="true" type="button">Claims</button>
+        </nav>
+      </div>
+    </header>
+
     <main class="container">
-      <h1>Policy Assistant</h1>
-      <form id="question-form">
-        <label for="question">Ask a question</label>
-        <textarea id="question" name="question" rows="4" required></textarea>
-        <button type="submit">Ask</button>
-      </form>
-      <pre id="answer" aria-live="polite"></pre>
+      <section class="card" aria-labelledby="claims-title">
+        <h1 id="claims-title">Claim check</h1>
+        <p class="lede">
+          Checks a claim before a credit note is raised. The tool recommends and cites the rule;
+          Commercial Finance decides. Nothing is changed or sent.
+        </p>
+
+        <form id="claim-form" novalidate>
+          <label for="q">Claim number, email ID, or paste an email</label>
+          <textarea id="q" rows="3" autocomplete="off" spellcheck="false"
+            placeholder="CLM-2604-04038 · EML-017 · or paste the stockist's email"></textarea>
+
+          <div class="pair">
+            <div class="field">
+              <label for="stockist">Stockist code <span class="hint">for a pasted email</span></label>
+              <input id="stockist" autocomplete="off" spellcheck="false" placeholder="STK0110" />
+            </div>
+            <div class="field">
+              <label for="received">Received date <span class="hint">for a pasted email</span></label>
+              <input id="received" type="date" />
+            </div>
+          </div>
+
+          <div class="actions">
+            <button type="submit" id="check-btn" class="btn btn-primary">Check claim</button>
+            <button type="button" id="pending-btn" class="btn btn-secondary">Check pending claims</button>
+          </div>
+        </form>
+      </section>
+
+      <section id="state" aria-live="polite"></section>
+      <section id="result"></section>
     </main>
+
     <script src="/public/app.js"></script>
   </body>
 </html>

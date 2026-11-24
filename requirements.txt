@@ -1,6 +1,8 @@
 fastapi
 uvicorn[standard]
-python-dotenv
+python-dotenv==1.2.4
 pandas>=2.0
+langgraph==1.2.24
 pytest
-httpx
+httpx==0.28.1
+pydantic==2.14.4

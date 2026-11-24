@@ -1,9 +1,252 @@
-from agent.rules import applicable_policy, evaluate_check
+"""Claim-check rules: at, one inside and one outside every limit."""
+
+from datetime import date, timedelta
+
+import pytest
+
+import config as cfg
+from agent.rules import (
+    FAIL, NEEDS_PERSON, PASS, UNKNOWN,
+    check_earlier, check_invoice, check_quantity, check_window,
+    credit_note_age, fmt_int, is_earlier, no_invoice_rule,
+)
+
+EXP = date(2026, 1, 31)
+INV = date(2026, 3, 11)
+D = lambda n: timedelta(days=n)  # noqa: E731
 
 
-def test_applicable_policy_accepts_active_policy():
-    assert applicable_policy({"active": "true"})
+def test_config_values_and_sources():
+    assert cfg.NEAR_EXPIRY_DAYS_BEFORE.value == 90 and cfg.NEAR_EXPIRY_DAYS_BEFORE.cite() == "CO-POL-014 v4.2 §5.2, p.3"
+    assert cfg.EXPIRED_DAYS_AFTER.value == 90 and cfg.EXPIRED_DAYS_AFTER.page == 3
+    assert cfg.TRANSIT_CLAIM_DAYS.value == 7 and cfg.TRANSIT_CLAIM_DAYS.section == "§5.2"
+    assert cfg.CREDIT_NOTE_DAYS.value == 30 and cfg.CREDIT_NOTE_DAYS.cite() == "CO-POL-014 v4.2 §5.6, p.4"
 
 
-def test_evaluate_check_matches_required_answer():
-    assert evaluate_check({"required_answer": "yes"}, " yes ")
+# --- 1 window -------------------------------------------------------------- #
+
+@pytest.mark.parametrize("ref, outcome", [
+    (EXP - D(91), FAIL),   # one outside
+    (EXP - D(90), PASS),   # at the start
+    (EXP - D(89), PASS),
+    (EXP, PASS),           # at expiry
+    (EXP + D(1), FAIL),    # one outside
+])
+def test_window_near_expiry(ref, outcome):
+    r = check_window("Near expiry", ref, EXP, None)
+    assert r.outcome == outcome and r.clause == "§5.2" and r.page == 3
+
+
+@pytest.mark.parametrize("ref, outcome", [
+    (EXP, FAIL),           # expiry day itself is not "expired"
+    (EXP + D(1), PASS),
+    (EXP + D(89), PASS),
+    (EXP + D(90), PASS),   # at the limit
+    (EXP + D(91), FAIL),   # one outside
+])
+def test_window_expired(ref, outcome):
+    assert check_window("Expired", ref, EXP, None).outcome == outcome
+
+
+@pytest.mark.parametrize("ctype", ["Breakage in transit", "Short supply"])
+@pytest.mark.parametrize("ref, outcome", [
+    (INV - D(1), FAIL),    # before the invoice
+    (INV, PASS),
+    (INV + D(6), PASS),
+    (INV + D(7), PASS),    # at the limit
+    (INV + D(8), FAIL),    # one outside
+])
+def test_window_transit(ctype, ref, outcome):
+    assert check_window(ctype, ref, EXP, INV).outcome == outcome
+
+
+def test_window_transit_no_invoice_date():
+    r = check_window("Breakage in transit", INV, EXP, None)
+    assert r.outcome == UNKNOWN and "no invoice date to measure the 7 days" in r.reason.lower()
+
+
+def test_window_unknown_type_and_missing_dates():
+    assert check_window("Damaged", INV, EXP, INV).outcome == UNKNOWN
+    assert check_window(None, INV, EXP, INV).outcome == UNKNOWN
+    assert check_window("Expired", None, EXP, None).outcome == UNKNOWN
+    assert check_window("Expired", INV, None, None).outcome == UNKNOWN
+
+
+def test_window_c2_reason():
+    r = check_window("Breakage in transit", date(2026, 4, 1), None, INV)
+    assert r.outcome == FAIL and "21 days after invoice 2026-03-11" in r.reason and "limit 7" in r.reason
+
+
+# --- 2 invoice ------------------------------------------------------------- #
+
+INVOICE = {
+    "invoice_no": "INV/W01/2603/067626", "stockist_code": "STK0086",
+    "rows": [{"batch_no": "G2560373", "evidence": ["primary_sales.csv:70889"]}],
+    "evidence": ["primary_sales.csv:70889"],
+}
+
+
+def test_invoice_missing_ref_is_unknown():
+    r = check_invoice(None, None, "STK0086", "G2560373")
+    assert r.outcome == UNKNOWN and "no invoice reference" in r.reason.lower()
+    assert check_invoice("", None, "STK0086", "G2560373").outcome == UNKNOWN
+
+
+def test_invoice_not_found():
+    assert check_invoice("INV/X", None, "STK0086", "G2560373").outcome == FAIL
+
+
+def test_invoice_other_stockist():
+    r = check_invoice("INV/W01/2603/067626", INVOICE, "STK0001", "G2560373")
+    assert r.outcome == FAIL and "STK0086" in r.reason
+
+
+def test_invoice_batch_not_on_it():
+    assert check_invoice("INV/W01/2603/067626", INVOICE, "STK0086", "X999").outcome == FAIL
+
+
+def test_invoice_pass_with_evidence():
+    r = check_invoice("INV/W01/2603/067626", INVOICE, "STK0086", "G2560373")
+    assert r.outcome == PASS and r.evidence == ["primary_sales.csv:70889"]
+    assert r.clause == "§5.3" and r.page == 3
+
+
+# --- 3 quantity ------------------------------------------------------------ #
+
+def test_quantity_equal_passes():
+    assert check_quantity(242, 541, 783).outcome == PASS
+
+
+def test_quantity_one_over_fails():
+    r = check_quantity(243, 541, 783)
+    assert r.outcome == FAIL and "over by 1" in r.reason
+
+
+def test_quantity_reason_shows_sum():
+    r = check_quantity(242, 541, 4516)
+    assert r.outcome == PASS and "earlier 541 + this 242 = 783 vs invoiced 4,516" in r.reason
+    assert r.clause == "§5.5" and r.page == 3
+
+
+def test_quantity_c4_over_by_two():
+    r = check_quantity(6594, 0, 6592)
+    assert r.outcome == FAIL and "6,594" in r.reason and "6,592" in r.reason and "over by 2" in r.reason
+
+
+def test_quantity_unknown_packs():
+    assert check_quantity(10, 0, None).outcome == UNKNOWN
+
+
+def test_quantity_zero_invoiced_fails():
+    assert check_quantity(1, 0, 0).outcome == FAIL
+
+
+# --- 4 earlier claim ------------------------------------------------------- #
+
+C1120 = {"claim_no": "CLM-2603-01120", "claim_date": date(2026, 3, 10), "qty_claimed": 299,
+         "claim_type": "Near expiry", "evidence": ["expiry_claims.csv:1"]}
+C1463 = {"claim_no": "CLM-2604-01463", "claim_date": date(2026, 4, 7), "qty_claimed": 242,
+         "claim_type": "Expired", "evidence": ["expiry_claims.csv:2"]}
+
+
+def test_earlier_none_passes():
+    r = check_earlier([], 242)
+    assert r.outcome == PASS and r.clause == "Sch. 2 §2.6" and r.doc == "SC-AGR-CF-003"
+
+
+def test_earlier_exact_repeat_links_original_and_first():
+    r = check_earlier([C1463, C1120], 242)  # order given does not matter
+    assert r.outcome == FAIL and r.link == "CLM-2604-01463"
+    assert "Exact repeat of CLM-2604-01463" in r.reason and "CLM-2603-01120" in r.reason
+    assert r.evidence == ["expiry_claims.csv:1", "expiry_claims.csv:2"]
+
+
+def test_earlier_different_qty_links_first():
+    r = check_earlier([C1120], 242)
+    assert r.outcome == FAIL and r.link == "CLM-2603-01120"
+    assert r.reason.startswith("Earlier claim exists; first = CLM-2603-01120")
+    assert "299 packs" in r.reason
+
+
+def test_is_earlier_date_then_claim_no():
+    a = {"claim_no": "CLM-2604-00001", "claim_date": date(2026, 4, 1)}
+    b = {"claim_no": "CLM-2604-00002", "claim_date": date(2026, 4, 1)}
+    c = {"claim_no": "CLM-2604-00000", "claim_date": date(2026, 4, 2)}
+    assert is_earlier(a, b) and not is_earlier(b, a)
+    assert is_earlier(b, c) and not is_earlier(c, a)
+    assert not is_earlier(a, a)
+
+
+# --- 5 no-invoice rule ----------------------------------------------------- #
+
+def test_no_invoice_c3_reason():
+    r = no_invoice_rule(4209, 790)
+    assert r.outcome == NEEDS_PERSON
+    assert r.reason.startswith("Batch was sold to this stockist (4,209 packs) and 790 is within it")
+    assert "'Approved.' is not enough" in r.reason
+    assert r.clause.startswith("§5.4") and r.page == 3
+
+
+def test_no_invoice_qty_above():
+    r = no_invoice_rule(100, 101)
+    assert r.outcome == NEEDS_PERSON and "101 is above it" in r.reason
+
+
+def test_no_invoice_not_sold():
+    for packs in (0, None):
+        r = no_invoice_rule(packs, 5)
+        assert r.outcome == NEEDS_PERSON and "not invoiced to this stockist" in r.reason
+
+
+def test_no_invoice_passes_only_with_all_three():
+    assert no_invoice_rule(100, 100, True).outcome == PASS
+    assert no_invoice_rule(100, 101, True).outcome == NEEDS_PERSON
+    assert no_invoice_rule(0, 1, True).outcome == NEEDS_PERSON
+
+
+# --- 6 credit-note age ----------------------------------------------------- #
+
+CLAIM = date(2026, 7, 29)
+
+
+@pytest.mark.parametrize("days, late", [(29, False), (30, False), (31, True)])
+def test_credit_note_age_limit(days, late):
+    r = credit_note_age(CLAIM, CLAIM + D(days))
+    assert r["days"] == days and r["late"] is late and not r["pending"]
+
+
+def test_credit_note_age_c8_pending_overdue():
+    r = credit_note_age(CLAIM, None, date(2026, 9, 30))
+    assert r["days"] == 63 and r["late"] and r["pending"]
+    assert r["due_date"] == date(2026, 8, 28) and r["days_late"] == 33
+    assert "overdue: 63 days" in r["reason"] and r["clause"] == "§5.6" and r["page"] == 4
+    # justified with the data: dates, limit, due date, days over
+    for text in ("Claim received 2026-07-29", "no credit note by 2026-09-30",
+                 "30 days from receipt of the claim", "due by 2026-08-28", "33 days overdue"):
+        assert text in r["reason"]
+
+
+def test_credit_note_late_justified():
+    # C1: claim 2026-04-01, CN/E01/2607/86533 on 2026-07-30
+    r = credit_note_age(date(2026, 4, 1), date(2026, 7, 30), credit_note_no="CN/E01/2607/86533")
+    assert r["days"] == 120 and r["late"] and r["days_late"] == 90 and not r["pending"]
+    for text in ("late by 90 days", "Claim received 2026-04-01",
+                 "credit note CN/E01/2607/86533 dated 2026-07-30 = 120 days", "due by 2026-05-01"):
+        assert text in r["reason"]
+
+
+def test_credit_note_on_time_and_pending_not_late():
+    r = credit_note_age(CLAIM, CLAIM + D(30))
+    assert not r["late"] and r["days_late"] == 0 and r["reason"].startswith("Credit note on time")
+    r = credit_note_age(CLAIM, None, CLAIM + D(30))
+    assert not r["late"] and r["reason"].startswith("Pending 30 days")
+
+
+def test_credit_note_age_unmeasurable():
+    assert credit_note_age(CLAIM, None, None)["days"] is None
+
+
+def test_fmt_int_indian_grouping():
+    assert fmt_int(4516) == "4,516"
+    assert fmt_int(1039214) == "10,39,214"
+    assert fmt_int(242) == "242"

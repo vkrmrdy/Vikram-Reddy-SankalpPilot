@@ -1,0 +1,55 @@
+:root {
+  color-scheme: light;
+  font-family: Inter, system-ui, sans-serif;
+}
+
+body {
+  margin: 0;
+  background: #f5f7fb;
+  color: #182033;
+}
+
+.container {
+  width: min(680px, calc(100% - 32px));
+  margin: 64px auto;
+}
+
+form,
+#answer {
+  background: white;
+  border: 1px solid #dde3ed;
+  border-radius: 12px;
+  padding: 20px;
+}
+
+form {
+  display: grid;
+  gap: 12px;
+}
+
+textarea,
+button {
+  font: inherit;
+}
+
+textarea {
+  resize: vertical;
+  border: 1px solid #bcc6d6;
+  border-radius: 8px;
+  padding: 10px;
+}
+
+button {
+  border: 0;
+  border-radius: 8px;
+  background: #2948a5;
+  color: white;
+  padding: 10px 16px;
+  cursor: pointer;
+}
+
+#answer {
+  margin-top: 16px;
+  min-height: 48px;
+  white-space: pre-wrap;
+}

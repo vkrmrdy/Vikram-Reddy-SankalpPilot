@@ -1,0 +1,21 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Policy Assistant</title>
+    <link rel="stylesheet" href="/public/style.css" />
+  </head>
+  <body>
+    <main class="container">
+      <h1>Policy Assistant</h1>
+      <form id="question-form">
+        <label for="question">Ask a question</label>
+        <textarea id="question" name="question" rows="4" required></textarea>
+        <button type="submit">Ask</button>
+      </form>
+      <pre id="answer" aria-live="polite"></pre>
+    </main>
+    <script src="/public/app.js"></script>
+  </body>
+</html>

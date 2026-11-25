@@ -7,8 +7,10 @@ returns the source row keys it used ("<file>:<row>", row = 1-based data row as
 delivered) so flows can show evidence. Unknown keys return None.
 
 Rules:
-- Only EXACT duplicate rows are removed. Everything else is normalised,
-  flagged or left as null. Blanks are never filled with a guess.
+- Only EXACT duplicate rows are removed, plus one client rule for expiry_claims: a
+  claim with the same stockist, invoice number and quantity as an earlier claim is dropped
+  (earliest kept; listed in the load log). Everything else is normalised, flagged or left
+  as null. Blanks are never filled with a guess.
 - One shared parse_date() and one normalise_*() per code type.
 - Free text (e.g. claim_emails.body) is untrusted and stored exactly as read.
 """
@@ -318,6 +320,26 @@ def _drop_exact_duplicates(df: pd.DataFrame, file: str, log: LoadLog, key_col: s
             "first occurrence kept",
         )
     return df.loc[~dup].reset_index(drop=True)
+
+
+def _drop_repeat_claims(df: pd.DataFrame, file: str, log: LoadLog) -> pd.DataFrame:
+    """Client rule: a claim with the same stockist, invoice number and quantity as an earlier
+    claim is the same claim repeated, so it is dropped and the earliest one (claim_date, then
+    claim_no) is kept. A different invoice number or a different quantity is a different claim
+    and is kept. A claim with no invoice number is never matched on its (blank) invoice."""
+    key = ["stockist_code", "original_invoice_ref", "qty_claimed"]
+    usable = df[key].notna().all(axis=1)
+    ordered = df[usable].sort_values(["claim_date", "claim_no"], na_position="last")
+    repeat = ordered.duplicated(subset=key, keep="first")
+    if not repeat.any():
+        return df
+    first = {tuple(r[k] for k in key): r["claim_no"] for _, r in ordered[~repeat].iterrows()}
+    pairs = [f"{r['claim_no']} (repeat of {first[tuple(r[k] for k in key)]})"
+             for _, r in ordered[repeat].iterrows()]
+    log.add(file, "same stockist, invoice and quantity as an earlier claim", int(repeat.sum()),
+            "dropped", pairs, "earliest claim kept; a different invoice or quantity is kept; "
+            "dropped: " + ", ".join(pairs))
+    return df.drop(index=ordered[repeat].index).reset_index(drop=True)
 
 
 def _read_csv(directory: Path, filename: str) -> pd.DataFrame:
@@ -941,6 +963,7 @@ def _clean_expiry_claims(d: Path, log: LoadLog, skus, stockists, batches):
     _number_column(df, "qty_claimed", f, log, "claim_no", integer=True)
     _number_column(df, "claim_value_inr", f, log, "claim_no")
     _number_column(df, "credit_value_inr", f, log, "claim_no")
+    df = _drop_repeat_claims(df, f, log)  # after codes and numbers are normalised
     log.add_if(
         f,
         "claim_value_inr blank",

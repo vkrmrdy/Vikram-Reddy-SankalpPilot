@@ -60,6 +60,7 @@ AGENTS.md  README.md  requirements.txt  .python-version  .env.example
   - codes: trim, upper-case; `PFL-1303` → `PFL1303`; `CFN01` → `CF-N01`; batch numbers upper-case.
   - dates: parse `dd-mm-yyyy`, `yyyy-mm-dd`, `dd/mm/yyyy`, `yyyy/mm/dd` and `dd-Mon-yyyy`. Log rows that fail; do not guess.
   - exact duplicate rows: drop, and count them in a load log.
+  - `expiry_claims` (client rule): a claim with the **same stockist, invoice number and quantity** as an earlier claim is the same claim repeated: drop it and keep the earliest (claim_date, then claim_no); every dropped claim is listed in the load log with the claim it repeats (24 rows, e.g. CLM-2605-04451 repeats CLM-2604-01463). A different invoice or a different quantity is a different claim and is kept; a claim with no invoice number is never matched on its blank invoice.
 - `batch_master` is the **source of truth for mfg and expiry dates**. Expiry month = mfg month + shelf_life_months − 1, last day (holds for all 663 batches). Snapshot expiry dates match batch_master on every row.
 - `batch_qty_packs` is the **manufactured** quantity, never available stock. Availability = `cnf_stock_snapshot.qty_on_hand_packs` at the stockist's home C&F, latest snapshot on or before `as_of`.
 - `avg_monthly_outward_packs` is unreliable (client). Use dispatches from `primary_sales` instead.

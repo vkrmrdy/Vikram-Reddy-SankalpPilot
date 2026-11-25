@@ -1,20 +1,22 @@
-"""claim_check flow for Commercial Finance: a LangGraph StateGraph.
+"""Intake and claim eligibility for Commercial Finance: a LangGraph StateGraph.
 
 This one file holds the state, the nodes (one function per node) and the edges.
 
-read_input -> extract_fields -> require_fields -> lookup_stockist -> lookup_batch
--> (match_register, emails only) -> gather_context -> [window | invoice | quantity | earlier]
--> (no_invoice_rule, only when the invoice reference is missing) -> decide
--> draft_reply -> build_response -> write_audit
+check_input -> classify_request -> [route by intent] -> identify_claim
+            -> existing_claim | new_claim_eligibility   (or not_supported)
+            -> gather_context -> [window | invoice | quantity | earlier]
+            -> (no_invoice_rule, only when the invoice reference is missing) -> decide
+            -> draft_reply -> build_response -> write_audit
 
-expiry_claims.csv (the register) is the source of truth for submitted claims. An email is
-a query: if it names a claim number, or matches a register claim (same stockist, batch and
-quantity), it is answered from that register claim. Only an email with no claim in the
-register is checked on its own fields.
+Every input is first checked, then classified, then routed; a claim's eligibility is checked
+only after the claim is identified. expiry_claims.csv (the register) is the record of
+submitted claims. The claim date is the date the goods reached the C&F, which only a register
+claim has; an email's received date is never used as a claim date.
 
-Code decides. The model (agent/llm.py) only reads an email into fields and drafts a
-reply. Nothing here creates or changes a claim, raises a credit note or sends email.
-The only write is one audit line to config.AUDIT_LOG_PATH (never under data/).
+The tool only CHECKS eligibility. It never creates, logs, edits or closes a claim, never
+raises a credit note, never sends a reply and never writes to data/ or SAP. Every outcome is
+advice to a person in Commercial Finance. The only write is one audit line to
+config.AUDIT_LOG_PATH (never under data/).
 """
 
 from __future__ import annotations
@@ -33,22 +35,28 @@ from langgraph.graph import END, START, StateGraph
 
 import config
 from agent import llm, rules, tools
-from agent.data import (DATA_DIR, PATTERNS, normalise_batch, normalise_invoice,
-                        normalise_stockist, parse_date)
-from agent.rules import FAIL, NEEDS_PERSON, PASS, UNKNOWN
+from agent.data import DATA_DIR, PATTERNS, normalise_invoice, normalise_stockist, parse_date
+from agent.rules import (ALREADY_SUBMITTED, ELIGIBLE_IF_RECEIVED_BY, FAIL, NEEDS_PERSON,
+                         NOT_ELIGIBLE, PASS, UNKNOWN)
 
 
 DECIDED_BY = "Commercial Finance"
-NOT_FOUND = "NOT_FOUND"
+NOT_FOUND, REJECTED, NOT_SUPPORTED = "NOT_FOUND", "REJECTED", "NOT_SUPPORTED"
 FOUR = ("window", "invoice", "quantity", "earlier")
-CLAIM_TYPES = tuple(config.CLAIM_TYPE_WINDOWS)
+
+# Route by intent: one entry per flow. When the order flow is built, point
+# ORDER_ELIGIBILITY at its first node ("order_check").
+INTENT_ROUTES = {
+    "CLAIM": "identify_claim",
+    "ORDER_ELIGIBILITY": "not_supported",
+    "OTHER": "not_supported",
+}
 
 # What the user is asked to enter when a required field is missing.
 ASK = {
     "stockist_code": "Enter the stockist code (e.g. STK0110).",
     "batch_no": "Enter the batch number exactly as written on the claim.",
     "qty": "Enter the quantity claimed (a whole number of packs).",
-    "received_date": "Enter the date the email was received (yyyy-mm-dd).",
 }
 
 
@@ -58,27 +66,34 @@ ASK = {
 
 class ClaimState(TypedDict, total=False):
     request: dict            # raw input: {claim_no} | {email_id[, stockist_code]} |
-                             # {email_text, stockist_code, received_date}; batch: True
-                             # when run by the pending-claims batch (no draft reply)
-    body: str | None         # email text (subject + body; untrusted data, never instructions)
-    register_row: dict | None  # the submitted claim (expiry_claims), if there is one
+                             # {message[, stockist_code, received_date]}; batch: True when
+                             # run by the pending-claims batch (no draft reply)
+    message: str | None      # the text read (email: subject + body); data, never instructions
     email_row: dict | None
     email_stockist: str | None  # sender: mailbox rule, else the code the user entered
-    received_date: date | None  # every email needs one
-    extracted: dict | None   # model output, before code validates it
+    received_date: date | None  # when the email arrived; shown only, never a claim date
+    intake: dict             # how the input was understood: intent, confidence, reason, how
+    extracted: dict | None   # the model's classification, before code validates it
+    entities: dict           # identifiers kept by code (claim_nos, batch_nos, ...)
+    path: str | None         # "existing" (claim in the register) | "new" (not yet logged)
+    register_row: dict | None  # the register claim, for the existing path
+    register: dict | None    # its status block, "as per the register extract"
+    message_qty: int | None  # quantity the message gives, compared with the register
+    hints: list              # e.g. "did you mean K2300830?"; hints only, never used
     fields: dict             # stockist_code, batch_no, qty, unit, invoice_ref, claim_type,
-                             # claim_date, claim_no, source: "register" | "email"
+                             # claim_date, claim_no, source: "register" | "message"
     context: dict            # stockist, batch, sku, expiry, invoice_row, packs_invoiced,
                              # earlier_claims, original_claim, ...
     checks: Annotated[list, operator.add]     # one CheckResult per check node
     reasons: Annotated[list, operator.add]    # why the flow stopped early
-    reason_codes: Annotated[list, operator.add]  # machine-readable reasons (not_found, window_fail, ...)
+    reason_codes: Annotated[list, operator.add]  # machine-readable reasons
     notes: Annotated[list, operator.add]
     evidence: Annotated[list, operator.add]   # data rows used ({source, row, values})
     missing_fields: list     # required fields the user must enter
     model_calls: Annotated[list, operator.add]  # one usage entry per model call
     status: str | None
     recommendation: str
+    deadline: dict | None    # new claims: when the goods must reach the C&F
     credit_note: dict | None
     draft: str | None        # the draft reply (node draft_reply; LangGraph forbids a node
                              # and a state key sharing a name)
@@ -115,25 +130,284 @@ def _to_date(value: Any) -> date | None:
     return None if pd.isna(ts) else ts.date()
 
 
-# --------------------------------------------------------------------------- #
-# 1-6 sequential: input, fields, lookups
-# --------------------------------------------------------------------------- #
+def _in_text(value: Any, text: str) -> bool:
+    squash = lambda s: re.sub(r"\s+", "", str(s)).upper()  # noqa: E731
+    return squash(value) in squash(text)
+
+
+def _norm_invoice(s: str) -> str | None:
+    """Upper-case; INV-S02-2510-053444 and INV-S02/2510/053444 -> INV/S02/2510/053444."""
+    t = (s or "").strip().upper()
+    m = re.fullmatch(r"INV[-/ ]?([NEWS]\d{2})[-/ ](\d{4})[-/ ](\d{6})", t)
+    return f"INV/{m.group(1)}/{m.group(2)}/{m.group(3)}" if m else normalise_invoice(t)
+
+
+def _extract_date(as_of: date) -> str:
+    return f"the register extract of {as_of.day} {as_of.strftime('%b %Y')}"
+
 
 REGISTER_KEYS = ("claim_no", "claim_date", "stockist_code", "batch_no", "qty_claimed",
                  "claim_type", "original_invoice_ref", "status", "credit_note_no",
                  "credit_note_date", "claim_value_inr")
-RESEND = re.compile(r"\b(resend\w*|re-send\w*|sending again|again)\b", re.IGNORECASE)
-EXPIRY_WORD = re.compile(r"\bexp(iry|ired|iring)?\b", re.IGNORECASE)
-# Words that point to Breakage in transit / Short supply: code never sets those types.
-TRANSIT_WORD = re.compile(r"\b(break\w*|broken|damage\w*|transit|short\w*|leak\w*)\b",
-                          re.IGNORECASE)
+CLAIM_ID = re.compile(PATTERNS["claim"].pattern)
+EMAIL_ID = re.compile(r"EML-\d{3}")
 BATCH_IN_TEXT = re.compile(r"\b" + PATTERNS["batch"].pattern + r"\b")
+RESEND = re.compile(r"\b(resend\w*|re-send\w*|sending again|again)\b", re.IGNORECASE)
 
 
-def _is_email(state: ClaimState) -> bool:
+# --------------------------------------------------------------------------- #
+# 1 check_input (code): length, bare ids, load an email
+# --------------------------------------------------------------------------- #
+
+def _load_email(email_id: str, entered: str | None) -> dict:
+    row = tools.email.invoke({"email_id": email_id})
+    if row is None:
+        return _stop(NOT_FOUND, f"Email {email_id} is not in claim_emails.", "not_found")
+    mailbox = row["stockist_code_by_mailbox_rule"]
+    notes = []
+    if mailbox and entered and entered != mailbox:
+        notes.append(f"Stockist entered ({entered}) differs from the mailbox rule ({mailbox}); "
+                     "the mailbox rule is used.")
+    elif entered and not mailbox:
+        notes.append(f"Stockist {entered} entered by the user; the email has no mailbox-rule code.")
+    text = f"Subject: {row['subject']}\n\n{row['body']}" if row.get("subject") else row["body"]
+    return {"email_row": row, "message": text, "email_stockist": mailbox or entered,
+            "received_date": row["received_date"], "notes": notes,
+            "evidence": _ev(row, ("email_id", "received_date", "from_name",
+                                  "stockist_code_by_mailbox_rule"))}
+
+
+def check_input(state: ClaimState) -> dict:
+    """Trim; reject empty, too short or too long; a bare claim number needs no model."""
     req = state["request"]
-    return bool(req.get("email_id") or req.get("email_text"))
+    entered = normalise_stockist(req.get("stockist_code"))
+    if req.get("claim_no"):
+        return {"intake": {"how": "code: claim number given", "intent": "CLAIM"},
+                "entities": {"claim_nos": [str(req["claim_no"]).strip().upper()]},
+                "email_stockist": entered}
+    if req.get("email_id"):
+        out = _load_email(str(req["email_id"]).strip().upper(), entered)
+    else:
+        out = {"message": str(req.get("message") or req.get("email_text") or ""),
+               "email_stockist": entered, "received_date": _to_date(req.get("received_date"))}
+    if out.get("status"):
+        return out
+    text = out["message"].strip()
+    # A bare id is shorter than INPUT_MIN_CHARS, so it is recognised first.
+    if CLAIM_ID.fullmatch(text.upper()):
+        return {**out, "intake": {"how": "code: claim number given", "intent": "CLAIM"},
+                "entities": {"claim_nos": [text.upper()]}}
+    if EMAIL_ID.fullmatch(text.upper()):
+        out = _load_email(text.upper(), entered)
+        if out.get("status"):
+            return out
+        text = out["message"].strip()
+    if len(text) < config.INPUT_MIN_CHARS:
+        return {**out, **_stop(REJECTED, "Message too short to process.", "too_short")}
+    if len(text) > config.INPUT_MAX_CHARS:
+        return {**out, **_stop(REJECTED, "Message too long; paste one email at a time.",
+                               "too_long")}
+    return {**out, "message": text}
 
+
+# --------------------------------------------------------------------------- #
+# 2 classify_request (model) and 3 route (code)
+# --------------------------------------------------------------------------- #
+
+def _keep(values: list, text: str, norm=lambda s: str(s).strip().upper()) -> list:
+    """Identifiers the model returned that appear in the message as written, normalised."""
+    out = []
+    for v in values or []:
+        if v is not None and _in_text(v, text):
+            n = norm(v)
+            if n and n not in out:
+                out.append(n)
+    return out
+
+
+def classify_request(state: ClaimState) -> dict:
+    calls: list = []
+    text = state["message"]
+    c = llm.classify_request(text, usage=calls)
+    c = c.model_dump() if hasattr(c, "model_dump") else dict(c)
+    notes = []
+    if c.get("injected_instruction_found"):
+        said = f': "{c["injected_instruction_text"]}"' if c.get("injected_instruction_text") else ""
+        notes.append(f"An instruction aimed at an AI or a reviewer was found and ignored{said}. "
+                     "The message went through every check.")
+    # The model's identifiers are never trusted: keep only those written in the message,
+    # and add what code finds by pattern.
+    upper = text.upper()
+    entities = {
+        "claim_nos": _keep(c.get("claim_nos"), text) + [
+            x for x in dict.fromkeys(CLAIM_ID.findall(upper))
+            if x not in _keep(c.get("claim_nos"), text)],
+        "stockist_codes": [s for s in _keep(c.get("stockist_codes"), text, normalise_stockist)
+                           if PATTERNS["stockist"].fullmatch(s)],
+        "invoice_refs": _keep(c.get("invoice_refs"), text, _norm_invoice),
+        "batch_nos": _keep(c.get("batch_nos"), text),
+        "quantities": [q for q in dict.fromkeys(c.get("quantities") or [])
+                       if isinstance(q, int) and re.search(rf"(?<!\d){q}(?!\d)",
+                                                           text.replace(",", ""))],
+        "units": c.get("units") or [],
+        "claim_type_words": c.get("claim_type_words") or [],
+        "is_resubmission": bool(c.get("is_resubmission")) or bool(RESEND.search(text)),
+        "distinct_item_count": int(c.get("distinct_item_count") or 0),
+    }
+    for b in dict.fromkeys(BATCH_IN_TEXT.findall(upper)):
+        if b not in entities["batch_nos"]:
+            entities["batch_nos"].append(b)
+    intake = {"how": "model", "intent": c["intent"], "confidence": c["confidence"],
+              "reason": c["reason"]}
+    out = {"intake": intake, "entities": entities, "extracted": c, "model_calls": calls,
+           "notes": notes}
+    if c["confidence"] == "low":
+        return {**out, **_stop(NEEDS_PERSON, "Could not tell what this message is about.",
+                               "unclear")}
+    return out
+
+
+def not_supported(state: ClaimState) -> dict:
+    """Not a claim: say so and leave it to a person. Never answered from general knowledge."""
+    intake = state["intake"]
+    if intake["intent"] == "ORDER_ELIGIBILITY":
+        return _stop(NOT_SUPPORTED, "Order questions are not handled yet; forward to the RSM / C&F.",
+                     "order_not_supported")
+    return _stop(NOT_SUPPORTED, "This message is not a claim and this tool does not handle it "
+                                f"yet; it needs a person. ({intake.get('reason')})",
+                 "not_a_claim")
+
+
+# --------------------------------------------------------------------------- #
+# 4 identify_claim (code)
+# --------------------------------------------------------------------------- #
+
+def _stockist_candidates(state: ClaimState, e: dict) -> tuple[list, list[str]]:
+    """(code, where it came from) for every stockist the input names, plus notes."""
+    cands = []
+    sender = state.get("email_stockist")
+    if sender:
+        where = "mailbox rule" if (state.get("email_row") or {}).get(
+            "stockist_code_by_mailbox_rule") == sender else "entered by the user"
+        cands.append((sender, where))
+    for s in e.get("stockist_codes", []):
+        cands.append((s, "the message"))
+    for ref in e.get("invoice_refs", []):
+        inv = tools.invoice.invoke({"invoice_ref": ref})
+        if inv:
+            cands.append((inv["stockist_code"], f"invoice {ref}"))
+    notes = []
+    if cands and all(w.startswith("invoice") for _, w in cands):
+        code, where = cands[0]
+        name = (tools.stockist.invoke({"stockist_code": code}) or {}).get("stockist_name")
+        notes.append(f"Stockist {code} ({name}) taken from {where}; the sender is not verified "
+                     "(no mailbox-rule code).")
+    return cands, notes
+
+
+def identify_claim(state: ClaimState) -> dict:
+    """Which claim is this? Claim number first; then stockist + batch; then invoice + batch."""
+    e = state.get("entities") or {}
+    notes: list[str] = []
+    claim_nos = e.get("claim_nos", [])
+    quantities = e.get("quantities", [])
+    qty = quantities[0] if len(quantities) == 1 else None
+
+    # a) a claim number alone is enough (status questions)
+    if len(claim_nos) > 1:
+        return _stop(NEEDS_PERSON, f"The message names several claims ({', '.join(claim_nos)}); "
+                                   "check them one by one.", "several_claims")
+    if claim_nos:
+        row = tools.register_claim.invoke({"claim_no": claim_nos[0]})
+        if row is None:
+            return _stop(NOT_FOUND, f"Claim {claim_nos[0]}: no such claim in the register "
+                                    "(expiry_claims).", "not_found")
+        sender = state.get("email_stockist")
+        if sender and row["stockist_code"] != sender:
+            return _stop(NEEDS_PERSON, f"Claim {claim_nos[0]} belongs to {row['stockist_code']}, "
+                                       f"but the message is from {sender}; a person checks before "
+                                       "replying.", "other_stockist")
+        return {"register_row": row, "path": "existing", "message_qty": qty}
+
+    # b) stockist: mailbox rule / entered, the message, or an invoice it quotes
+    cands, stk_notes = _stockist_candidates(state, e)
+    notes += stk_notes
+    codes = list(dict.fromkeys(c for c, _ in cands))
+    if len(codes) > 1:
+        return {"notes": notes, **_stop(
+            NEEDS_PERSON, "The stockist codes disagree: " + ", ".join(
+                f"{c} ({w})" for c, w in cands) + ".", "stockist_conflict")}
+    stockist = codes[0] if codes else None
+    stockist_row = tools.stockist.invoke({"stockist_code": stockist}) if stockist else None
+    if stockist and stockist_row is None:
+        return _stop(NOT_FOUND, f"Stockist {stockist} is not in stockist_master.", "not_found")
+
+    # c) items: distinct batch numbers
+    batches = e.get("batch_nos", [])
+    items = max(len(batches), e.get("distinct_item_count") or 0)
+    if items > 1:
+        return {"notes": notes, **_stop(NEEDS_PERSON, f"The email lists {items} items; check "
+                                                      "each separately.", "several_items")}
+    batch = batches[0] if batches else None
+    if batch:
+        times = len(re.findall(re.escape(batch), (state.get("message") or "").upper()))
+        if times > 1:
+            notes.append(f"The message names batch {batch} {times} times; treated as one item.")
+
+    missing, reasons = [], []
+    if not stockist:
+        missing.append("stockist_code")
+        reasons.append("Cannot identify the stockist: no mailbox-rule code, stockist code or "
+                       "known invoice in the message.")
+    if not batch:
+        missing.append("batch_no")
+        reasons.append("Batch number missing; nothing is guessed.")
+    if missing:
+        return {"notes": notes, "missing_fields": missing, "status": NEEDS_PERSON,
+                "reasons": reasons, "reason_codes": ["missing_fields"]}
+
+    # d) find register claims: stockist + batch, then invoice + batch
+    matches = tools.claims_on.invoke({"stockist_code": stockist, "batch_no": batch})
+    for ref in e.get("invoice_refs", []) if not matches else []:
+        matches = tools.claims_on_invoice.invoke({"invoice_ref": ref, "batch_no": batch})
+        if matches:
+            break
+    if matches:
+        pick = next((m for m in matches if qty is not None and m["qty_claimed"] == qty),
+                    matches[-1])
+        others = [m["claim_no"] for m in matches if m["claim_no"] != pick["claim_no"]]
+        if others:
+            notes.append(f"Other register claims on this stockist and batch: {', '.join(others)}.")
+        row = tools.register_claim.invoke({"claim_no": pick["claim_no"]})
+        return {"notes": notes, "register_row": row, "path": "existing", "message_qty": qty}
+
+    # not in the register: a new claim, if the batch is known and a quantity is given
+    batch_row = tools.batch.invoke({"batch_no": batch})
+    if batch_row is None:
+        hints = []
+        for cand in rules.batch_swap_candidates(batch):
+            b = tools.batch.invoke({"batch_no": cand})
+            if b:
+                sku = tools.sku.invoke({"sku_code": b["sku_code"]}) or {}
+                hints.append(f"Did you mean {cand} ({sku.get('product_description')}, "
+                             f"{b['sku_code']})? This is a hint only; nothing is guessed.")
+        why = (f"Batch {batch!r} is not a valid batch number."
+               if not PATTERNS["batch"].fullmatch(batch) else
+               f"Batch {batch} is not in batch_master: the batch predates the data or is "
+               "mistyped. Escalate, do not reject.")
+        return {"notes": notes, "hints": hints, **_stop(NEEDS_PERSON, why, "batch_not_found")}
+    if qty is None:
+        why = ("Quantity missing; nothing is guessed." if not quantities else
+               f"The message gives several quantities ({', '.join(map(str, quantities))}).")
+        return {"notes": notes, "missing_fields": ["qty"], **_stop(NEEDS_PERSON, why,
+                                                                   "missing_fields")}
+    return {"notes": notes, "path": "new", "message_qty": qty,
+            "context": {"stockist": stockist_row, "batch": batch_row}}
+
+
+# --------------------------------------------------------------------------- #
+# 5 existing_claim and 6 new_claim_eligibility
+# --------------------------------------------------------------------------- #
 
 def _register_fields(row: dict, query_email: str | None = None) -> dict:
     return {
@@ -146,245 +420,99 @@ def _register_fields(row: dict, query_email: str | None = None) -> dict:
     }
 
 
-def read_input(state: ClaimState) -> dict:
-    req = state["request"]
-    if req.get("claim_no"):
-        row = tools.register_claim.invoke({"claim_no": req["claim_no"]})
-        if row is None:
-            return _stop(NOT_FOUND, f"Claim number {req['claim_no']} is not in expiry_claims.",
-                         "not_found")
-        return {"register_row": row, "evidence": _ev(row, REGISTER_KEYS)}
-
-    # An email is a query. Sender, received date and any claim number it names come first.
-    out: dict = {"notes": [], "evidence": []}
-    given = normalise_stockist(req.get("stockist_code"))
-    if req.get("email_id"):
-        row = tools.email.invoke({"email_id": req["email_id"]})
-        if row is None:
-            return _stop(NOT_FOUND, f"Email {req['email_id']} is not in claim_emails.", "not_found")
-        mailbox = row["stockist_code_by_mailbox_rule"]
-        stockist = mailbox or given
-        if mailbox and given and given != mailbox:
-            out["notes"].append(f"Stockist entered ({given}) differs from the mailbox rule "
-                                f"({mailbox}); the mailbox rule is used.")
-        elif given and not mailbox:
-            out["notes"].append(f"Stockist {given} entered by the user; the email has no "
-                                "mailbox-rule code.")
-        received = row["received_date"] or _to_date(req.get("received_date"))
-        text = f"Subject: {row['subject']}\n\n{row['body']}" if row.get("subject") else row["body"]
-        out.update(email_row=row, body=text, evidence=_ev(row, (
-            "email_id", "received_date", "from_name", "stockist_code_by_mailbox_rule")))
+def _register_block(row: dict) -> dict:
+    """The register status, stated "as per the register extract of 30 Sep 2026"."""
+    as_of = tools.as_of.invoke({})
+    block = {"as_of": as_of, "claim_no": row["claim_no"], "status": row["status"],
+             "claim_date": row["claim_date"], "credit_note_no": row.get("credit_note_no"),
+             "credit_note_date": row.get("credit_note_date"),
+             "credit_value_inr": row.get("credit_value_inr"), "days_pending": None,
+             "overdue": None}
+    head = f"As per {_extract_date(as_of)}: claim {row['claim_no']} is {row['status']}"
+    if row["status"] == "Credited":
+        text = head + (f", credited on {row['credit_note_no']} dated "
+                       f"{_jsonable(row['credit_note_date'])}" if row.get("credit_note_no") else "")
+        if row.get("credit_value_inr") is not None:
+            text += f", INR {rules.fmt_inr(row['credit_value_inr'])}"
+    elif row["status"] == "Pending" and row.get("claim_date"):
+        age = rules.credit_note_age(row["claim_date"], None, as_of)
+        block.update(days_pending=age["days"], overdue=age["late"])
+        text = (head + f" since {_jsonable(row['claim_date'])}: {age['days']} days at "
+                f"{_jsonable(as_of)}, " + ("over the 30-day limit; credit note overdue"
+                                           if age["late"] else "within the 30-day limit")
+                + f" ({config.CREDIT_NOTE_DAYS.cite()})")
     else:
-        stockist, received = given, _to_date(req.get("received_date"))
-        out["body"] = req["email_text"]
-    out.update(email_stockist=stockist, received_date=received)
-
-    named = sorted(set(PATTERNS["claim"].findall(out["body"].upper())))  # code, not model
-    if len(named) > 1:
-        return {**out, **_stop(NEEDS_PERSON, f"The email names several claims "
-                                             f"({', '.join(named)}); check them one by one.",
-                               "several_claims")}
-    if named:
-        reg = tools.register_claim.invoke({"claim_no": named[0]})
-        if reg is None:
-            return {**out, **_stop(NOT_FOUND, f"Claim {named[0]} named in the email is not in "
-                                              "expiry_claims, the register of submitted claims.",
-                               "not_found")}
-        if stockist and reg["stockist_code"] != stockist:
-            return {**out, **_stop(NEEDS_PERSON, f"Claim {named[0]} belongs to "
-                                                 f"{reg['stockist_code']}, but the email is from "
-                                                 f"{stockist}; a person checks before replying.",
-                               "other_stockist")}
-        out["notes"].append(f"The email asks about claim {named[0]}; answered from the register "
-                            "(expiry_claims), the record of submitted claims.")
-        out["register_row"] = reg
-        out["evidence"] = out["evidence"] + _ev(reg, REGISTER_KEYS)
-    return out
+        text = head + (f" (claimed {_jsonable(row['claim_date'])})" if row.get("claim_date") else "")
+    block["text"] = text + "."
+    return _jsonable(block)
 
 
-def extract_fields(state: ClaimState) -> dict:
-    row = state.get("register_row")
+def existing_claim(state: ClaimState) -> dict:
+    """The claim is in the register: report its status first, then run the checks on the
+    REGISTER row (its own claim date and claim type)."""
+    row = state["register_row"]
     email_id = (state.get("email_row") or {}).get("email_id") or (
-        "pasted email" if _is_email(state) else None)
-    if row is not None:  # register rows are already structured: no model
-        return {"fields": _register_fields(row, email_id)}
-
-    calls: list = []
-    ext = llm.extract_claim_fields(state["body"], usage=calls)  # model reads; code validates
-    ext = ext.model_dump() if hasattr(ext, "model_dump") else dict(ext)
-    text, notes = state["body"], []
-    if ext.get("injected_instruction_found"):
-        notes.append("An instruction in the email was ignored; the claim went through every check.")
-    if calls and calls[-1].get("fallback") and calls[-1]["provider"] != "placeholder":
-        notes.append(f"Email not read by the model ({calls[-1]['fallback']}).")
-
-    # The model's output is never trusted: each value must appear in the email as written.
-    batch, inv, qty = ext.get("batch_no"), ext.get("invoice_ref"), ext.get("qty")
-    if batch and not _in_text(batch, text):
-        notes.append(f"Model returned batch {batch!r}, which is not in the email text; ignored.")
-        batch = None
-    if inv and not _in_text(inv, text):
-        notes.append(f"Model returned invoice {inv!r}, which is not in the email text; ignored.")
-        inv = None
-    qty = qty if isinstance(qty, int) and not isinstance(qty, bool) else None
-    if qty is not None and not re.search(rf"(?<!\d){qty}(?!\d)", text.replace(",", "")):
-        notes.append(f"Model returned quantity {qty}, which is not in the email text; ignored.")
-        qty = None
-    claim_type = ext.get("claim_type") if ext.get("claim_type") in CLAIM_TYPES else None
-
-    # Items = distinct batch numbers. Code counts the batch numbers in the text; the model's
-    # count covers badly written ones. The higher count is used (a person checks if > 1).
-    seen = BATCH_IN_TEXT.findall(text.upper())
-    items = max(len(set(seen)), int(ext.get("claim_lines") or 0))
-    for b in sorted(set(seen)):
-        if seen.count(b) > 1 and items == 1:
-            notes.append(f"The email names batch {b} {seen.count(b)} times; treated as one item.")
-    return {"extracted": ext, "notes": notes, "model_calls": calls, "fields": {
-        "stockist_code": state.get("email_stockist"), "batch_no": normalise_batch(batch),
-        "qty": qty, "unit": ext.get("unit"), "invoice_ref": normalise_invoice(inv),
-        "claim_type": claim_type, "claim_date": state.get("received_date"), "claim_no": None,
-        "source": "email", "query_email": email_id, "product_text": ext.get("product_text"),
-        "claim_lines": items,
-        "claim_type_source": "email" if claim_type else None,
-    }}
-
-
-def _in_text(value: str, text: str) -> bool:
-    squash = lambda s: re.sub(r"\s+", "", str(s)).upper()  # noqa: E731
-    return squash(value) in squash(text)
-
-
-def _batch_ok(f: dict) -> bool:
-    return bool(f.get("batch_no") and PATTERNS["batch"].fullmatch(f["batch_no"]))
-
-
-def require_fields(state: ClaimState) -> dict:
-    """Stockist, batch and quantity (and, for every email, the received date) must be present
-    and valid before any lookup or check. Missing -> NEEDS_PERSON, asking the user for them."""
-    f, req = state["fields"], state["request"]
-    is_email = _is_email(state)
-    if f.get("claim_lines", 1) > 1:
-        return _stop(NEEDS_PERSON, f"The email lists {f['claim_lines']} items; check each "
-                                   "separately.", "several_items")
-    missing, reasons = [], []
-    if not (state.get("email_stockist") if is_email else f.get("stockist_code")):
-        missing.append("stockist_code")
-        reasons.append("Stockist code missing: the email has no mailbox-rule code."
-                       if state.get("email_row") else "Stockist code missing.")
-    if not f.get("batch_no"):
-        missing.append("batch_no")
-        reasons.append("Batch number missing; nothing is guessed.")
-    elif not _batch_ok(f):
-        missing.append("batch_no")
-        reasons.append(f"Batch number {f['batch_no']!r} is not a valid batch number.")
-    if not f.get("qty") or f["qty"] <= 0:
-        missing.append("qty")
-        reasons.append("Quantity missing or not a positive whole number.")
-    if is_email and state.get("received_date") is None:
-        missing.append("received_date")
-        reasons.append(f"Received date {req['received_date']!r} is not a valid date."
-                       if req.get("received_date") else
-                       "Received date missing: every email needs the date it was received.")
-    if not missing:
-        return {}
-    return {"status": NEEDS_PERSON, "reasons": reasons, "missing_fields": missing,
-            "reason_codes": ["missing_fields"]}
-
-
-def lookup_stockist(state: ClaimState) -> dict:
-    code = state["fields"]["stockist_code"]
-    row = tools.stockist.invoke({"stockist_code": code})
-    if row is None:
-        return _stop(NOT_FOUND, f"Stockist {code} is not in stockist_master.", "not_found")
-    ctx = {**state.get("context", {}), "stockist": row}
-    return {"context": ctx, "evidence": _ev(row, ("stockist_code", "stockist_name", "cnf_code"))}
-
-
-def lookup_batch(state: ClaimState) -> dict:
-    f = state["fields"]
-    row = tools.batch.invoke({"batch_no": f["batch_no"]})
-    if row is None:
-        reason = (f"Batch {f['batch_no']} is not in batch_master: the batch predates the data. "
+        "pasted message" if state.get("message") else None)
+    out = {"fields": _register_fields(row, email_id), "register": _register_block(row),
+           "evidence": _ev(row, REGISTER_KEYS)}
+    if email_id:
+        out["notes"] = [f"The message is about claim {row['claim_no']}, already in the register "
+                        "(expiry_claims), the record of submitted claims."]
+    stockist_row = tools.stockist.invoke({"stockist_code": row["stockist_code"]})
+    batch_row = tools.batch.invoke({"batch_no": row["batch_no"]})
+    if batch_row is None:
+        reason = (f"Batch {row['batch_no']} is not in batch_master: the batch predates the data. "
                   "Escalate, do not reject; never take the expiry from the claim.")
-        if f.get("invoice_ref") and tools.invoice.invoke({"invoice_ref": f["invoice_ref"]}) is None:
-            reason += f" Invoice {f['invoice_ref']} is not in primary_sales either."
-        return _stop(NEEDS_PERSON, reason, "batch_predates_data")
-    sku = tools.sku.invoke({"sku_code": row["sku_code"]}) or {}
-    ctx = {**state.get("context", {}), "batch": row, "sku": sku, "expiry": row["expiry_date"],
-           "pack": sku.get("pack")}
-    notes = []
-    if state.get("missing_fields"):
-        notes.append(f"Batch {row['batch_no']} = {row['sku_code']} "
-                     f"({sku.get('product_description')}) found in batch_master.")
-    product = (f.get("product_text") or "").strip()
-    if product and sku.get("product_description"):
-        stem = "".join(ch for ch in product.split()[0] if ch.isalpha())[:4].lower()
-        if stem and stem not in sku["product_description"].lower():
-            notes.append(f"Email names {product!r}, but batch {row['batch_no']} is "
-                         f"{row['sku_code']} ({sku['product_description']}). Check the product.")
-    return {"context": ctx, "notes": notes,
-            "evidence": _ev(row, ("batch_no", "sku_code", "mfg_date", "expiry_date"))
-            + _ev(sku, ("sku_code", "product_description", "pack", "pts_inr"))}
-
-
-def match_register(state: ClaimState) -> dict:
-    """Emails only. The register is the record of submitted claims: an email with the same
-    stockist, batch and quantity as a register claim is a query about that claim, and the
-    flow continues on the register row."""
-    f = state["fields"]
-    on_batch = tools.claims_on.invoke({"stockist_code": f["stockist_code"], "batch_no": f["batch_no"]})  # every date, every status
-    same = [c for c in on_batch if c["qty_claimed"] == f["qty"]]
-    if same:
-        reg = tools.register_claim.invoke({"claim_no": same[0]["claim_no"]})
-        notes = [f"This email is about claim {reg['claim_no']}, already in the register (same "
-                 f"stockist, batch and {reg['qty_claimed']} packs; claimed "
-                 f"{_jsonable(reg['claim_date'])}; status {reg['status']}). The register is the "
-                 "record of the claim: do not log or credit it again."]
-        if f.get("invoice_ref") and f["invoice_ref"] != reg["original_invoice_ref"]:
-            notes.append(f"The email quotes invoice {f['invoice_ref']}; the register has "
-                         f"{reg['original_invoice_ref']}. The register is used.")
-        fields = {**_register_fields(reg, f.get("query_email")), "product_text": f.get("product_text")}
-        return {"register_row": reg, "fields": fields, "notes": notes,
-                "evidence": _ev(reg, REGISTER_KEYS)}
-    if not on_batch:
-        note = "No claim on this stockist and batch is in the register (expiry_claims)."
-        if RESEND.search(state.get("body") or ""):
-            note += " The email says it is a resend, but there is nothing in the register to match."
-    else:
-        note = (f"The register has {len(on_batch)} claim(s) on this stockist and batch "
-                f"(first = {on_batch[0]['claim_no']}), none for {f['qty']} packs.")
-    # Not in the register: the email is checked on its own fields, so its claim type matters.
-    fields, type_note = _claim_type_from_dates(state, f)
-    out = {"notes": [note] + ([type_note] if type_note else [])}
-    if fields:
-        out["fields"] = fields
+        if row.get("original_invoice_ref") and tools.invoice.invoke(
+                {"invoice_ref": row["original_invoice_ref"]}) is None:
+            reason += f" Invoice {row['original_invoice_ref']} is not in primary_sales either."
+        return {**out, **_stop(NEEDS_PERSON, reason, "batch_predates_data")}
+    sku = tools.sku.invoke({"sku_code": batch_row["sku_code"]}) or {}
+    out["context"] = {"stockist": stockist_row, "batch": batch_row, "sku": sku,
+                      "expiry": batch_row["expiry_date"], "pack": sku.get("pack")}
+    out["evidence"] = (out["evidence"]
+                       + _ev(stockist_row, ("stockist_code", "stockist_name", "cnf_code"))
+                       + _ev(batch_row, ("batch_no", "sku_code", "mfg_date", "expiry_date"))
+                       + _ev(sku, ("sku_code", "product_description", "pack", "pts_inr")))
     return out
 
 
-def _claim_type_from_dates(state: ClaimState, f: dict) -> tuple[dict | None, str | None]:
-    """Emails only, and only when the email does not name the type. Code sets Expired or Near
-    expiry from the received date and the batch_master expiry; it never sets Breakage in
-    transit or Short supply (a person does)."""
-    if f.get("claim_type") or not f.get("claim_date"):
-        return None, None
-    text = state.get("body") or ""
-    if TRANSIT_WORD.search(text):
-        return None, ("Claim type not stated in the email, which mentions damage, transit or "
-                      "short supply; code does not set those types, a person does.")
-    if not EXPIRY_WORD.search(text):
-        return None, None
-    expiry = state["context"]["expiry"]
-    kind = "Expired" if f["claim_date"] > expiry else "Near expiry"
-    note = (f"Claim type not stated in the email; set to {kind} by code: received "
-            f"{_jsonable(f['claim_date'])} is {'after' if kind == 'Expired' else 'on or before'} "
-            f"expiry {_jsonable(expiry)} (batch_master).")
-    return {**f, "claim_type": kind, "claim_type_source": "dates"}, note
+def new_claim_eligibility(state: ClaimState) -> dict:
+    """The claim is not in the register, so it has no claim date. Check what can be checked
+    (invoice, quantity, earlier claims); the window is UNKNOWN and the deadline is shown."""
+    e, ctx = state["entities"], dict(state["context"])
+    batch_row, stockist_row = ctx["batch"], ctx["stockist"]
+    sku = tools.sku.invoke({"sku_code": batch_row["sku_code"]}) or {}
+    claim_type = rules.claim_type_from_words(e.get("claim_type_words"))
+    invoices = e.get("invoice_refs", [])
+    notes = []
+    if len(invoices) > 1:
+        notes.append(f"The message quotes several invoices ({', '.join(invoices)}); the first is "
+                     "checked.")
+    if claim_type is None:
+        notes.append("Claim type not stated in the message's own words; both windows are shown.")
+    if e.get("is_resubmission"):
+        notes.append("The message says it is resending a claim, but no earlier claim on this "
+                     "stockist and batch was found in the register.")
+    email_id = (state.get("email_row") or {}).get("email_id") or "pasted message"
+    fields = {
+        "stockist_code": stockist_row["stockist_code"], "batch_no": batch_row["batch_no"],
+        "qty": state["message_qty"], "unit": (e.get("units") or [None])[0],
+        "invoice_ref": invoices[0] if invoices else None, "claim_type": claim_type,
+        "claim_type_source": "message words" if claim_type else None,
+        "claim_date": None, "claim_no": None, "source": "message", "query_email": email_id,
+    }
+    ctx.update({"sku": sku, "expiry": batch_row["expiry_date"], "pack": sku.get("pack")})
+    return {"fields": fields, "context": ctx, "notes": notes,
+            "evidence": _ev(stockist_row, ("stockist_code", "stockist_name", "cnf_code"))
+            + _ev(batch_row, ("batch_no", "sku_code", "mfg_date", "expiry_date"))
+            + _ev(sku, ("sku_code", "product_description", "pack", "pts_inr"))}
 
 
 def _before(c: dict, f: dict) -> bool:
     """Is register claim c a submitted claim before this one?
     Register claim: earlier claim_date, or same date and lower claim_no.
-    Email not in the register: every register claim on the stockist + batch counts,
+    A claim not in the register: every register claim on the stockist + batch counts,
     whatever its date (the register is the source of truth for submitted claims)."""
     if c["claim_no"] == f.get("claim_no"):
         return False
@@ -399,8 +527,10 @@ def gather_context(state: ClaimState) -> dict:
     """Every lookup the four checks need. No check node looks anything up itself."""
     f, ctx = state["fields"], dict(state.get("context", {}))
     inv = tools.invoice.invoke({"invoice_ref": f.get("invoice_ref")})
-    packs, packs_ev = tools.packs_invoiced.invoke({"stockist_code": f["stockist_code"], "batch_no": f["batch_no"]})
-    earlier = [c for c in tools.claims_on.invoke({"stockist_code": f["stockist_code"], "batch_no": f["batch_no"]}) if _before(c, f)]
+    packs, packs_ev = tools.packs_invoiced.invoke({"stockist_code": f["stockist_code"],
+                                                   "batch_no": f["batch_no"]})
+    earlier = [c for c in tools.claims_on.invoke({"stockist_code": f["stockist_code"],
+                                                  "batch_no": f["batch_no"]}) if _before(c, f)]
     not_rejected = [c for c in earlier if c["status"] != "Rejected"]
     original = next((c for c in earlier if c["qty_claimed"] == f["qty"]), None)
     reg = state.get("register_row")
@@ -417,11 +547,13 @@ def gather_context(state: ClaimState) -> dict:
         "ref_date": original["claim_date"] if original else f.get("claim_date"),
         "value_inr": value,
     })
-    ev = ([tools.evidence_row(r, {"invoice_no": inv["invoice_no"], "stockist_code": inv["stockist_code"],
-                              "invoice_date": _jsonable(inv["invoice_date"])})
+    ev = ([tools.evidence_row(r, {"invoice_no": inv["invoice_no"],
+                                  "stockist_code": inv["stockist_code"],
+                                  "invoice_date": _jsonable(inv["invoice_date"])})
            for r in inv["evidence"]] if inv else []) + packs_ev
-    ev += [tools.evidence_row(e, {"claim_no": c["claim_no"], "claim_date": _jsonable(c["claim_date"]),
-                              "qty_claimed": c["qty_claimed"], "status": c["status"]})
+    ev += [tools.evidence_row(e, {"claim_no": c["claim_no"],
+                                  "claim_date": _jsonable(c["claim_date"]),
+                                  "qty_claimed": c["qty_claimed"], "status": c["status"]})
            for c in earlier for e in c["evidence"]]
     return {"context": ctx, "evidence": ev}
 
@@ -432,6 +564,9 @@ def gather_context(state: ClaimState) -> dict:
 
 def window(state: ClaimState) -> dict:
     f, c = state["fields"], state["context"]
+    if f["source"] != "register":  # not yet logged: no claim date, show the deadline
+        return {"checks": [rules.check_window_not_logged(f.get("claim_type"), c["expiry"],
+                                                         c["invoice_date"])]}
     return {"checks": [rules.check_window(f.get("claim_type"), c["ref_date"], c["expiry"],
                                           c["invoice_date"])]}
 
@@ -444,9 +579,9 @@ def invoice(state: ClaimState) -> dict:
 
 def quantity(state: ClaimState) -> dict:
     f, c = state["fields"], state["context"]
-    return {"checks": [rules.check_quantity(f["qty"], c["qty_earlier_not_rejected"],
-                                            c["packs_invoiced"],
-                                            [e["source"] + ":" + e["row"] for e in c["packs_evidence"]])]}
+    return {"checks": [rules.check_quantity(
+        f["qty"], c["qty_earlier_not_rejected"], c["packs_invoiced"],
+        [e["source"] + ":" + e["row"] for e in c["packs_evidence"]])]}
 
 
 def earlier(state: ClaimState) -> dict:
@@ -493,22 +628,24 @@ def _credit_note(state: ClaimState) -> tuple[dict | None, list[str]]:
     return {**_jsonable(age), "evidence": row.get("evidence", []), "source": source}, notes
 
 
-def decide(state: ClaimState) -> dict:
-    credit_note, notes = _credit_note(state)
-    if state.get("status"):  # stopped early: NOT_FOUND or NEEDS_PERSON with the reason
-        status = state["status"]
-        prefix = "Not found" if status == NOT_FOUND else "Needs a person"
-        return {"status": status, "notes": notes, "credit_note": credit_note,
-                "recommendation": f"{prefix}: " + " ".join(state.get("reasons", []))}
+def _code(c, original: dict | None) -> str:
+    """Machine-readable reason for one failing check (batch summary, check set)."""
+    if c.name == "earlier":
+        return "exact_repeat" if original else "earlier_claim"
+    if c.name == "invoice" and c.outcome == UNKNOWN:
+        return "no_invoice_ref"
+    return f"{c.name}_{c.outcome.lower()}"  # window_fail, window_unknown, invoice_fail, ...
 
+
+def _checks_decision(state: ClaimState, names: tuple[str, ...]) -> dict:
+    """PASS if every named check passes; else NEEDS_PERSON with the rule, clause and
+    "Recommend reject" where it applies."""
     by = {c.name: c for c in state["checks"]}
     assert all(n in by for n in FOUR), "decide must see all four checks"
-    if all(by[n].outcome == PASS for n in FOUR):
-        return {"status": PASS, "notes": notes, "credit_note": credit_note,
-                "recommendation": "All four checks pass. Recommend credit; Commercial Finance "
-                                  "approves the credit note."}
-
-    failing = [by[n] for n in FOUR if by[n].outcome != PASS]
+    failing = [by[n] for n in names if by[n].outcome != PASS]
+    if not failing:
+        return {"status": PASS, "recommendation": "All four checks pass. Recommend credit; "
+                                                  "Commercial Finance approves the credit note."}
     reasons = [f"{c.name} {c.outcome}: {c.reason} ({_cite(c)})" for c in failing]
     if "no_invoice_rule" in by:
         reasons.append(f"no-invoice rule: {by['no_invoice_rule'].reason} "
@@ -530,37 +667,87 @@ def decide(state: ClaimState) -> dict:
         held = [by["no_invoice_rule"] if c.name == "invoice" and "no_invoice_rule" in by else c
                 for c in failing]
         rec = "Hold for a person: " + " ".join(f"{c.reason} ({_cite(c)})" for c in held)
-    return {"status": NEEDS_PERSON, "recommendation": rec, "reasons": reasons, "notes": notes,
-            "credit_note": credit_note, "reason_codes": [_code(c, original) for c in failing]}
+    return {"status": NEEDS_PERSON, "recommendation": rec, "reasons": reasons,
+            "reason_codes": [_code(c, original) for c in failing]}
 
 
-def _code(c, original: dict | None) -> str:
-    """Machine-readable reason for one failing check (batch summary, check set)."""
-    if c.name == "earlier":
-        return "exact_repeat" if original else "earlier_claim"
-    if c.name == "invoice" and c.outcome == UNKNOWN:
-        return "no_invoice_ref"
-    return f"{c.name}_{c.outcome.lower()}"  # window_fail, window_unknown, invoice_fail, ...
+PREFIX = {NOT_FOUND: "Not found", REJECTED: "Rejected", NOT_SUPPORTED: "Not supported"}
 
 
-STOCKIST_ASKS = {"batch_no": "the batch number", "qty": "the quantity claimed"}
+def decide(state: ClaimState) -> dict:
+    credit_note, notes = _credit_note(state)
+    base = {"notes": notes, "credit_note": credit_note}
+    row = state.get("register_row")
+    compare = None
+    if state.get("path") == "existing" and row and state.get("message_qty") is not None:
+        compare = rules.compare_with_register(state["message_qty"], row, tools.as_of.invoke({}))
+
+    if state.get("status"):  # stopped early, with the reason
+        status = state["status"]
+        rec = f"{PREFIX.get(status, 'Needs a person')}: " + " ".join(state.get("reasons", []))
+        if compare:
+            if compare["status"] != NEEDS_PERSON:
+                return {**base, "status": compare["status"], "recommendation": compare["reason"],
+                        "reason_codes": [compare["code"]]}
+            rec += " " + compare["reason"]
+            return {**base, "status": status, "recommendation": rec,
+                    "reasons": [compare["reason"]], "reason_codes": [compare["code"]]}
+        return {**base, "status": status, "recommendation": rec}
+
+    if state.get("path") == "new":  # window cannot be decided: invoice, quantity, earlier
+        d = _checks_decision(state, ("invoice", "quantity", "earlier"))
+        f, ctx = state["fields"], state["context"]
+        dl = rules.claim_deadline(f.get("claim_type"), ctx["expiry"], ctx["invoice_date"])
+        deadline = {"date": _jsonable(dl["deadline"]), "earliest": _jsonable(dl["earliest"]),
+                    "text": dl["text"], "clause": dl["policy"].cite()}
+        if d["status"] == PASS and dl["deadline"]:
+            return {**base, "deadline": deadline, "status": ELIGIBLE_IF_RECEIVED_BY,
+                    "recommendation": "Eligible on invoice, quantity and earlier claims, provided "
+                                      f"the goods reach the C&F by {deadline['date']}. "
+                                      f"{dl['text']} The claim is not in the register; logging "
+                                      "it stays with the C&F."}
+        if d["status"] == PASS:
+            d = {"status": NEEDS_PERSON, "reason_codes": ["window_unknown"],
+                 "recommendation": f"Hold for a person: {dl['text']}"}
+        return {**base, **d, "deadline": deadline}
+
+    d = _checks_decision(state, FOUR)  # a register claim: the four checks on its own row
+    if compare and compare["status"] != NEEDS_PERSON:
+        return {**base, "status": compare["status"],
+                "recommendation": f"{compare['reason']} (Checks on the register claim: "
+                                  f"{d['status']}.)",
+                "reasons": d.get("reasons", []), "reason_codes": [compare["code"]]}
+    if compare:
+        return {**base, "status": NEEDS_PERSON,
+                "recommendation": f"{compare['reason']} (Checks on the register claim: "
+                                  f"{d['status']}.)",
+                "reasons": [compare["reason"]] + d.get("reasons", []),
+                "reason_codes": [compare["code"]] + d.get("reason_codes", [])}
+    return {**base, **d}
+
+
+STOCKIST_ASKS = {"stockist_code": "your stockist code", "batch_no": "the batch number",
+                 "qty": "the quantity claimed"}
 
 
 def draft_reply(state: ClaimState) -> dict:
-    """Draft only, never sent. Skipped when there is no one to reply to yet."""
-    missing = state.get("missing_fields") or []
-    if (state["status"] == NOT_FOUND or "stockist_code" in missing
-            or state["request"].get("batch")):  # batch summary: no reply, no model call
+    """Draft only, never sent. Every outcome except a rejected input and batch mode."""
+    if state["status"] == REJECTED or state["request"].get("batch"):
         return {"draft": None}
     f, ctx = state.get("fields", {}), state.get("context", {})
     reg = state.get("register_row") or {}
+    missing = state.get("missing_fields") or []
+    claim_no = f.get("claim_no") or next(iter((state.get("entities") or {}).get("claim_nos", [])),
+                                         None)
     facts = {  # decided facts only: decision, failing rules, numbers
-        "status": state["status"], "claim_no": f.get("claim_no"),
+        "status": state["status"], "claim_no": claim_no,
         "stockist_name": (ctx.get("stockist") or {}).get("stockist_name"),
         "batch_no": f.get("batch_no"), "qty": f.get("qty"), "unit": f.get("unit"),
         "missing": [STOCKIST_ASKS[m] for m in missing if m in STOCKIST_ASKS],
         "failing": [{"rule": c.name, "reason": c.reason}
-                    for c in state.get("checks", []) if c.outcome != PASS],
+                    for c in state.get("checks", []) if c.outcome not in (PASS, UNKNOWN)
+                    or (c.outcome == UNKNOWN and c.name != "window")],
+        "deadline": (state.get("deadline") or {}).get("date"),
         "register_status": reg.get("status"), "claim_date": _jsonable(reg.get("claim_date")),
         "credit_note_no": reg.get("credit_note_no"),
         "credit_note_date": _jsonable(reg.get("credit_note_date")),
@@ -590,18 +777,27 @@ def build_response(state: ClaimState) -> dict:
     f = state.get("fields", {})
     ctx = state.get("context", {})
     missing = state.get("missing_fields") or []
+    intake = dict(state.get("intake") or {})
+    if state.get("received_date"):
+        intake["email_received_on"] = _jsonable(state["received_date"])
+    intent = intake.get("intent")
     return {"response": {
-        "flow": "claim_check",
+        "flow": "claim_check" if intent in (None, "CLAIM") else "intake",
         "status": state["status"],
         "recommendation": state["recommendation"],
         "decided_by": DECIDED_BY,
+        "intake": intake,
+        "entities": state.get("entities") or {},  # identifiers code kept from the message
         "lines": [c.to_dict() for c in checks],
         "evidence": state.get("evidence", []) + policy,
         "notes": state.get("notes", []),
         "reasons": state.get("reasons", []),
         "reason_codes": list(dict.fromkeys(state.get("reason_codes", []))),
         "missing_fields": missing,
-        "ask": " ".join(ASK[m] for m in missing) or None,
+        "ask": " ".join(ASK[m] for m in missing if m in ASK) or None,
+        "hints": state.get("hints") or [],
+        "register": state.get("register"),
+        "deadline": state.get("deadline"),
         "claim_type_note": next((n for n in state.get("notes", [])
                                  if n.startswith("Claim type not stated")), None),
         "credit_note": state.get("credit_note"),
@@ -619,8 +815,9 @@ def write_audit(state: ClaimState) -> dict:
     record = {
         "audit_id": audit_id,
         "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-        "flow": "claim_check",
+        "flow": resp["flow"],
         "input": state["request"],
+        "intake": resp["intake"],
         "fields": resp["fields"],
         "extracted": state.get("extracted"),
         "checks": resp["lines"],
@@ -649,24 +846,34 @@ def write_audit(state: ClaimState) -> dict:
 # Router: conditional edges
 # --------------------------------------------------------------------------- #
 
-def _route_stop(next_node: str):
-    """Any node that set a status (NOT_FOUND / NEEDS_PERSON) goes straight to decide."""
-    def route(state: ClaimState) -> str:
-        return "decide" if state.get("status") else next_node
-    return route
-
-
-def _route_require(state: ClaimState) -> str:
-    if not state.get("missing_fields"):
-        return "decide" if state.get("status") else "lookup_stockist"
-    # Fields missing: no checks run. A valid batch is still described for the person.
-    return "lookup_batch" if _batch_ok(state["fields"]) else "decide"
-
-
-def _route_after_batch(state: ClaimState) -> str:
+def _route_after_input(state: ClaimState) -> str:
     if state.get("status"):
         return "decide"
-    return "match_register" if state["fields"]["source"] == "email" else "gather_context"
+    if (state.get("intake") or {}).get("how", "").startswith("code"):
+        return "identify_claim"  # a bare claim number: no model needed
+    return "classify_request"
+
+
+def route(state: ClaimState) -> str:
+    """Route by intent through INTENT_ROUTES; a low-confidence message goes to a person."""
+    if state.get("status"):
+        return "decide"
+    return INTENT_ROUTES.get(state["intake"]["intent"], "not_supported")
+
+
+def _route_identified(state: ClaimState) -> str:
+    if state.get("path") == "existing":
+        return "existing_claim"
+    if state.get("status"):
+        return "decide"
+    return "new_claim_eligibility"
+
+
+def _route_stop(next_node: str):
+    """Any node that set a status goes straight to decide."""
+    def route_or_stop(state: ClaimState) -> str:
+        return "decide" if state.get("status") else next_node
+    return route_or_stop
 
 
 def _route_invoice(state: ClaimState) -> str:
@@ -685,10 +892,9 @@ CHECK_NODES = FOUR  # node names: window, invoice, quantity, earlier
 
 def build_claim_check_graph():
     g = StateGraph(ClaimState)
-    for fn in (read_input, extract_fields, require_fields,
-               lookup_stockist, lookup_batch, match_register,
-               gather_context, window, invoice, quantity,
-               earlier, no_invoice_rule):
+    for fn in (check_input, classify_request, not_supported, identify_claim, existing_claim,
+               new_claim_eligibility, gather_context, window, invoice, quantity, earlier,
+               no_invoice_rule):
         g.add_node(fn.__name__, fn)
     # decide is deferred: it runs only once every pending branch (the four checks, and the
     # no-invoice rule when it runs) has finished.
@@ -696,17 +902,17 @@ def build_claim_check_graph():
     for fn in (draft_reply, build_response, write_audit):
         g.add_node(fn.__name__, fn)
 
-    g.add_edge(START, "read_input")
-    g.add_conditional_edges("read_input", _route_stop("extract_fields"),
-                            ["extract_fields", "decide"])
-    g.add_edge("extract_fields", "require_fields")
-    g.add_conditional_edges("require_fields", _route_require,
-                            ["lookup_stockist", "lookup_batch", "decide"])
-    g.add_conditional_edges("lookup_stockist", _route_stop("lookup_batch"),
-                            ["lookup_batch", "decide"])
-    g.add_conditional_edges("lookup_batch", _route_after_batch,
-                            ["match_register", "gather_context", "decide"])
-    g.add_edge("match_register", "gather_context")
+    g.add_edge(START, "check_input")
+    g.add_conditional_edges("check_input", _route_after_input,
+                            ["classify_request", "identify_claim", "decide"])
+    g.add_conditional_edges("classify_request", route,
+                            sorted(set(INTENT_ROUTES.values())) + ["decide"])
+    g.add_edge("not_supported", "decide")
+    g.add_conditional_edges("identify_claim", _route_identified,
+                            ["existing_claim", "new_claim_eligibility", "decide"])
+    g.add_conditional_edges("existing_claim", _route_stop("gather_context"),
+                            ["gather_context", "decide"])
+    g.add_edge("new_claim_eligibility", "gather_context")
     for n in CHECK_NODES:                       # fan out
         g.add_edge("gather_context", n)
     for n in ("window", "quantity", "earlier"):  # fan in
@@ -722,12 +928,13 @@ def build_claim_check_graph():
 
 claim_check_graph = build_claim_check_graph()
 
+INPUT_KEYS = ("claim_no", "email_id", "message", "email_text", "stockist_code", "received_date")
+
 
 def run_claim_check(request: dict) -> dict:
     """Validate the input shape, run the graph, return the §7 response."""
-    if not any(request.get(k) for k in ("claim_no", "email_id", "email_text")):
-        raise ValueError("Give one of claim_no, email_id, or email_text "
-                         "(+ stockist_code and received_date).")
+    if not any(k in request for k in ("claim_no", "email_id", "message", "email_text")):
+        raise ValueError("Give one of claim_no, email_id, or message (+ stockist_code).")
     started = time.perf_counter()
     final = claim_check_graph.invoke({"request": dict(request)})
     resp = final["response"]
@@ -825,16 +1032,13 @@ def run_batch(status: str = "Pending") -> dict:
 # Accepted bodies:
 #   {"request_type": "claim_check", "input": {"claim_no": ...}}
 #   {"request_type": "claim_check", "input": {"email_id": ...[, "stockist_code": ...]}}
-#   {"request_type": "claim_check", "input": {"email_text": ..., "stockist_code": ...,
-#                                             "received_date": ...}}
+#   {"request_type": "claim_check", "input": {"message": ...[, "stockist_code", "received_date"]}}
 #   {"request_type": "claim_check", "input": {"status": "Pending"}}  -> batch summary
-#   {"question": "check claim CLM-2604-04038"[, "stockist_code", "received_date"]}
-# Code first: CLM-/EML- ids are found by regex. The model is asked only when no id is
-# found, and only to choose one of three labels (pending batch, pasted email, unclear).
+#   {"question": "<claim number, email ID, or a pasted message>"[, "stockist_code", ...]}
+# Every input goes through check_input -> classify_request -> route; a bare claim number
+# needs no model.
 
 REQUEST_TYPES = ("claim_check",)
-INPUT_KEYS = ("claim_no", "email_id", "email_text", "stockist_code", "received_date")
-IDS = re.compile(rf"\b({PATTERNS['claim'].pattern}|EML-\d{{3}})\b")
 
 
 def handle_ask(body: dict) -> dict:
@@ -853,35 +1057,8 @@ def handle_ask(body: dict) -> dict:
         if unknown:
             raise ValueError(f"Unknown input fields {sorted(unknown)}; use {INPUT_KEYS} or status.")
         return {"request_type": rtype, **run_claim_check(inp)}
-    if body.get("question"):
-        return {"request_type": rtype, **_from_question(body)}
+    if "question" in body:
+        extra = {k: body[k] for k in ("stockist_code", "received_date") if body.get(k)}
+        return {"request_type": rtype,
+                **run_claim_check({"message": str(body["question"] or ""), **extra})}
     raise ValueError('Send {"request_type": "claim_check", "input": {...}} or {"question": "..."}.')
-
-
-def _from_question(body: dict) -> dict:
-    text = str(body["question"]).strip()
-    extra = {k: body[k] for k in ("stockist_code", "received_date") if body.get(k)}
-    ids = list(dict.fromkeys(m.upper() for m in IDS.findall(text.upper())))
-    if len(ids) > 1:
-        raise ValueError(f"Name one claim number or email ID at a time (found {', '.join(ids)}).")
-    if ids:
-        key = "claim_no" if ids[0].startswith("CLM-") else "email_id"
-        inp = {key: ids[0], **({"stockist_code": extra["stockist_code"]}
-                               if key == "email_id" and "stockist_code" in extra else {})}
-        return {**run_claim_check(inp), "parsed": {"how": "code: id found in the text",
-                                                   "input": inp}}
-
-    calls: list = []
-    intent = llm.classify_question(text, usage=calls).intent  # model: one of three labels
-    parsed = {"how": "model: no id in the text", "intent": intent}
-    if intent == "claim_check_pending":
-        out = run_batch("Pending")
-    elif intent == "claim_check_email":
-        out = run_claim_check({"email_text": text, **extra})
-    else:
-        raise ValueError("No claim number (CLM-yymm-nnnnn) or email ID (EML-nnn) found. Enter "
-                         "one, paste the stockist's email with a stockist code, or ask to check "
-                         "the pending claims.")
-    usage = llm.summarise(calls + out["usage"]["calls"])
-    usage["run_seconds"] = out["usage"].get("run_seconds")
-    return {**out, "usage": usage, "parsed": parsed}

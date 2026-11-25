@@ -38,17 +38,23 @@ How a request flows: `app.py` -> `graph.handle_ask` -> `graph.run_claim_check` (
 ## API: POST /api/ask
 
 ```json
+{"question": "<claim number, email ID, or a pasted message>", "stockist_code": "STK0110"}
 {"request_type": "claim_check", "input": {"claim_no": "CLM-2604-04038"}}
 {"request_type": "claim_check", "input": {"email_id": "EML-017"}}
-{"request_type": "claim_check", "input": {"email_text": "...", "stockist_code": "STK0110", "received_date": "2026-10-15"}}
+{"request_type": "claim_check", "input": {"message": "...", "stockist_code": "STK0110"}}
 {"request_type": "claim_check", "input": {"status": "Pending"}}
-{"question": "check claim CLM-2604-04038"}
 ```
 
-The last form finds CLM-/EML- ids by regex first; the model is asked only when there is no
-id, and only to choose a label (pending batch, pasted email, unclear). `{"status": "Pending"}`
-runs every pending claim and returns a summary: count and INR by decision and by reason, and
-overdue credit notes. Bad requests get HTTP 400 with the reason.
+Every input is checked (15 to 5,000 characters), then classified by the model (CLAIM,
+ORDER_ELIGIBILITY, OTHER), then routed; a bare claim number or email ID needs no model.
+A claim is identified (claim number; stockist + batch; invoice + batch) before its
+eligibility is checked. An email's received date is never the claim date: a claim not yet in
+the register gets the deadline for the goods to reach the C&F instead of a window verdict.
+
+Outcomes: `PASS`, `ELIGIBLE_IF_RECEIVED_BY`, `NOT_ELIGIBLE`, `ALREADY_SUBMITTED`,
+`NEEDS_PERSON`, `NOT_FOUND`, `NOT_SUPPORTED`, `REJECTED`. `{"status": "Pending"}` runs every
+pending claim and returns a summary. Bad request shapes get HTTP 400. The tool never logs or
+changes a claim; a person in Commercial Finance decides.
 
 ## claim_check audit log
 
@@ -65,11 +71,10 @@ environment variable). The same record is also returned in the response as `audi
 
 ## Model (agent/llm.py)
 
-Three calls only: `extract_claim_fields` (reads an email into a fixed schema, structured
-output), `draft_reply` (a short reply from decided facts, marked "DRAFT, not sent") and
-`classify_question` (labels a typed request that names no claim or email ID).
-The model never decides; code validates every value it returns against the email text
-and the data. Prompts are in `agent/prompts.py` and contain no policy numbers.
+Two calls only: `classify_request` (one intent plus the identifiers as written, structured
+output) and `draft_reply` (a short reply from decided facts, marked "DRAFT, not sent").
+The model never decides; code keeps an identifier only if it appears in the message, and
+checks everything against the data. Prompts are in `agent/prompts.py` and contain no policy numbers.
 
 - Set `OPENROUTER_API_KEY` (see `.env.example`). `MODEL_NAME` picks the model (default
   `openai/gpt-4o-mini`).

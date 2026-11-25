@@ -169,7 +169,17 @@ textarea:focus, input:focus { outline: 2px solid var(--accent); outline-offset: 
 }
 .badge-PASS { color: var(--pass); background: var(--pass-bg); }
 .badge-NEEDS_PERSON { color: var(--hold); background: var(--hold-bg); }
-.badge-NOT_FOUND { color: var(--none); background: var(--none-bg); }
+.badge-NOT_FOUND, .badge-NOT_SUPPORTED, .badge-REJECTED { color: var(--none); background: var(--none-bg); }
+.badge-NOT_ELIGIBLE { color: var(--fail); background: var(--fail-bg); }
+.badge-ALREADY_SUBMITTED { color: var(--accent); background: var(--surface-2); border: 1px solid var(--accent); }
+.badge-ELIGIBLE_IF_RECEIVED_BY { color: var(--pass); background: var(--pass-bg); border: 1px dashed var(--pass); }
+.register {
+  background: var(--surface-2);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  padding: 10px 12px;
+  overflow-wrap: anywhere;
+}
 .recommendation { font-size: 1.05rem; font-weight: 600; margin: 0; overflow-wrap: anywhere; }
 .decided-by { color: var(--muted); margin: 0; font-size: 0.9rem; }
 .ask {

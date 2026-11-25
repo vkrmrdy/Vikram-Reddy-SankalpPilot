@@ -77,7 +77,9 @@ def _by_stockist_batch() -> dict:
     moved = s.sales[~s.sales["unsupplied"]]  # dispatches: cut rows that moved nothing excluded
     keys = ["stockist_code", "batch_no"]
     return {"moved": moved, "moved_ix": moved.groupby(keys, sort=False).indices,
-            "claims": s.claims, "claims_ix": s.claims.groupby(keys, sort=False).indices}
+            "claims": s.claims, "claims_ix": s.claims.groupby(keys, sort=False).indices,
+            "claims_inv_ix": s.claims.groupby(["original_invoice_ref", "batch_no"],
+                                              sort=False).indices}
 
 
 def _key(stockist_code: str, batch_no: str) -> tuple:
@@ -109,11 +111,22 @@ def packs_invoiced(stockist_code: str, batch_no: str) -> tuple[int, list[dict]]:
 def claims_on(stockist_code: str, batch_no: str) -> list[dict]:
     """Every register claim on this stockist + batch, any status, oldest first."""
     ix = _by_stockist_batch()
-    pos = ix["claims_ix"].get(_key(stockist_code, batch_no))
+    return _claim_rows(ix["claims_ix"].get(_key(stockist_code, batch_no)))
+
+
+@tool
+def claims_on_invoice(invoice_ref: str, batch_no: str) -> list[dict]:
+    """Every register claim quoting this invoice for this batch, any status, oldest first."""
+    ix = _by_stockist_batch()
+    key = (data.normalise_invoice(invoice_ref), data.normalise_batch(batch_no))
+    return _claim_rows(ix["claims_inv_ix"].get(key))
+
+
+def _claim_rows(pos) -> list[dict]:
     if pos is None or len(pos) == 0:
         return []
     out = []
-    for _, r in ix["claims"].iloc[pos].iterrows():
+    for _, r in _by_stockist_batch()["claims"].iloc[pos].iterrows():
         out.append({
             "claim_no": r["claim_no"],
             "claim_date": r["claim_date"].date() if pd.notna(r["claim_date"]) else None,

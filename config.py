@@ -514,6 +514,13 @@ CNF_SELF_ASSESSMENT_Q1FY27 = _agr(
 # Pilot settings (ours, not client policy; no page reference)
 # =========================================================================== #
 
+# Intake: a pasted message or email (subject + body) must be 15 to 5,000 characters after
+# trimming. The 30 sample emails are 55 to 395 characters with the subject line, so both
+# limits leave a wide margin. Shorter: "message too short to process". Longer: "message
+# too long; paste one email at a time".
+INPUT_MIN_CHARS = 15
+INPUT_MAX_CHARS = 5000
+
 # Audit log: one JSON line per claim_check run. Never under data/. On Vercel only /tmp
 # is writable and it is not kept between runs, so the record is also returned in the
 # response. Override with the AUDIT_LOG_PATH environment variable.

@@ -25,17 +25,17 @@
         </p>
 
         <form id="claim-form" novalidate>
-          <label for="q">Claim number, email ID, or paste an email</label>
+          <label for="q">Claim number, email ID, or paste a message</label>
           <textarea id="q" rows="3" autocomplete="off" spellcheck="false"
             placeholder="CLM-2604-04038 · EML-017 · or paste the stockist's email"></textarea>
 
           <div class="pair">
             <div class="field">
-              <label for="stockist">Stockist code <span class="hint">for a pasted email</span></label>
+              <label for="stockist">Stockist code <span class="hint">if the message has none</span></label>
               <input id="stockist" autocomplete="off" spellcheck="false" placeholder="STK0110" />
             </div>
             <div class="field">
-              <label for="received">Received date <span class="hint">for a pasted email</span></label>
+              <label for="received">Email received on <span class="hint">optional; not the claim date</span></label>
               <input id="received" type="date" />
             </div>
           </div>

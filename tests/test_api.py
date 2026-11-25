@@ -128,15 +128,19 @@ def test_c4_quantity_reject():
     assert "over by 2" in by_name(r)["quantity"]["reason"]
 
 
-def test_c5_exact_repeat_window_on_original_date():
+def test_c5_same_invoice_repeat_dropped_at_load():
+    # CLM-2605-04451 = same stockist, invoice and quantity as CLM-2604-01463: dropped at load
     r = run_claim_check({"claim_no": "CLM-2605-04451"})
+    assert r["status"] == "NOT_FOUND"
+    assert run_claim_check({"claim_no": "CLM-2604-01463"})["status"] == "NEEDS_PERSON"
+
+
+def test_exact_repeat_on_another_invoice_still_detected():
+    # same stockist + batch + quantity, different invoice: kept, and the check catches it
+    r = run_claim_check({"claim_no": "CLM-2506-04441"})
     lines = by_name(r)
-    assert "exact repeat of CLM-2604-01463" in r["recommendation"]
-    assert lines["earlier"]["link"] == "CLM-2604-01463"
-    assert "CLM-2603-01120" in lines["earlier"]["reason"]
-    assert "claimed 2026-04-07, +7 days" in lines["window"]["reason"]
-    assert "earlier 541 + this 242 = 783 vs invoiced 4,516" in lines["quantity"]["reason"]
-    assert any("Register status: Rejected" in n for n in r["notes"])
+    assert r["recommendation"].startswith("Recommend reject: exact repeat of CLM-2503-00329")
+    assert lines["earlier"]["link"] == "CLM-2503-00329" and lines["earlier"]["outcome"] == "FAIL"
 
 
 def test_c6_earlier_claim_hold_not_reject():
@@ -410,7 +414,7 @@ def test_audit_refuses_data_dir(monkeypatch):
 
 def test_data_dir_untouched(monkeypatch):
     before = {p.name: p.stat().st_mtime_ns for p in Path(DATA_DIR).iterdir()}
-    run_claim_check({"claim_no": "CLM-2605-04451"})
+    run_claim_check({"claim_no": "CLM-2604-01463"})
     after = {p.name: p.stat().st_mtime_ns for p in Path(DATA_DIR).iterdir()}
     assert before == after
 
@@ -631,7 +635,7 @@ def test_index_serves_the_claims_tab():
 @pytest.mark.parametrize("body, status", [
     ({"request_type": "claim_check", "input": {"claim_no": "CLM-2604-01043"}}, "PASS"),   # C1
     ({"question": "CLM-2604-04038"}, "NEEDS_PERSON"),                                     # C2
-    ({"question": "clm-2605-04451"}, "NEEDS_PERSON"),                                     # C5
+    ({"question": "clm-2604-01463"}, "NEEDS_PERSON"),                                     # C6
     ({"question": "EML-017"}, "NEEDS_PERSON"),                                            # C10
     ({"request_type": "claim_check", "input": {"email_id": "EML-019"}}, "NOT_ELIGIBLE"),  # I3
     ({"request_type": "claim_check", "input": {"claim_no": "CLM-0000-00000"}}, "NOT_FOUND"),
@@ -658,8 +662,8 @@ def test_ask_bad_requests_are_400(body, message):
 def test_pending_batch_summary():
     d = client.post("/api/ask", json={"request_type": "claim_check",
                                       "input": {"status": "Pending"}}).json()
-    assert d["mode"] == "batch" and d["count"] == 360 and d["as_of"] == "2026-09-30"
-    assert sum(v["count"] for v in d["by_status"].values()) == 360
+    assert d["mode"] == "batch" and d["count"] == 357 and d["as_of"] == "2026-09-30"
+    assert sum(v["count"] for v in d["by_status"].values()) == 357
     assert d["total_inr"] == pytest.approx(sum(c["value_inr"] for c in d["claims"]), abs=0.01)
     assert d["usage"]["model_calls"] == 0  # no draft replies in batch mode
     assert {"code", "label", "count", "inr"} <= set(d["by_reason"][0])

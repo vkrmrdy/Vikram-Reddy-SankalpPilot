@@ -250,3 +250,96 @@ def test_fmt_int_indian_grouping():
     assert fmt_int(4516) == "4,516"
     assert fmt_int(1039214) == "10,39,214"
     assert fmt_int(242) == "242"
+
+
+# --- intake: claims named in a message (not yet logged) --------------------- #
+
+from agent.rules import (ALREADY_SUBMITTED, NOT_ELIGIBLE, batch_swap_candidates,  # noqa: E402
+                         check_window_not_logged, claim_deadline, claim_type_from_words,
+                         compare_with_register, fmt_inr)
+
+EXP2 = date(2026, 9, 30)  # D2500228
+
+
+@pytest.mark.parametrize("words, label", [
+    (["expired"], "Expired"), (["Old stock expired"], "Expired"),
+    (["near expiry"], "Near expiry"), (["expiring Oct-26"], "Near expiry"),
+    (["broken in transit"], "Breakage in transit"), (["damaged"], "Breakage in transit"),
+    (["short supplied"], "Short supply"), (["short received"], "Short supply"),
+    (["Expiry claim"], None), (["expiry return"], None), ([], None), (None, None),
+    (["expired", "near expiry"], None),  # words conflict: no type
+])
+def test_claim_type_from_words_only(words, label):
+    assert claim_type_from_words(words) == label
+
+
+def test_deadline_type_unknown_is_expiry_plus_90():
+    d = claim_deadline(None, EXP2)
+    assert d["deadline"] == date(2026, 12, 29) and d["earliest"] == date(2026, 7, 2)
+    assert "both windows apply" in d["text"] and d["policy"].section == "§5.2"
+
+
+def test_deadline_by_type():
+    near = claim_deadline("Near expiry", EXP2)
+    assert (near["earliest"], near["deadline"]) == (EXP2 - D(90), EXP2)
+    exp = claim_deadline("Expired", EXP2)
+    assert (exp["earliest"], exp["deadline"]) == (EXP2 + D(1), EXP2 + D(90))
+    tr = claim_deadline("Short supply", EXP2, INV)
+    assert tr["deadline"] == INV + D(7) and "7 days after invoice" in tr["text"]
+    assert claim_deadline("Breakage in transit", EXP2, None)["deadline"] is None
+    assert claim_deadline(None, None)["deadline"] is None
+
+
+def test_window_not_logged_is_always_unknown():
+    r = check_window_not_logged(None, EXP2)
+    assert r.outcome == UNKNOWN and r.clause == "§5.2" and r.page == 3
+    assert r.reason.startswith("Claim not yet logged; the window is measured from the date the "
+                               "goods reach the C&F.")
+    assert "2026-12-29" in r.reason
+
+
+def test_batch_swap_candidates_are_hints_of_the_right_shape():
+    assert batch_swap_candidates("K23O0830") == ["K2300830"]
+    assert batch_swap_candidates("K2I00830") == ["K2100830"]
+    assert batch_swap_candidates("ZZZ") == []
+    assert batch_swap_candidates("k23o0830") == ["K2300830"]  # upper-cased first
+
+
+REG = {"claim_no": "CLM-2607-02943", "qty_claimed": 206, "status": "Credited",
+       "credit_note_no": "CN/S02/2609/84578", "credit_note_date": date(2026, 9, 5),
+       "claim_date": date(2026, 7, 20)}
+AS_OF = date(2026, 9, 30)
+
+
+def test_compare_same_qty_credited_not_eligible():
+    r = compare_with_register(206, REG, AS_OF)
+    assert r["status"] == NOT_ELIGIBLE and r["code"] == "already_credited"
+    assert "Already credited on CN/S02/2609/84578 dated 2026-09-05" in r["reason"]
+
+
+@pytest.mark.parametrize("claimed, days, word", [
+    (date(2026, 9, 22), 8, "within"), (date(2026, 8, 31), 30, "within"),
+    (date(2026, 8, 30), 31, "over"),
+])
+def test_compare_same_qty_pending_already_submitted(claimed, days, word):
+    r = compare_with_register(226, {**REG, "qty_claimed": 226, "status": "Pending",
+                                    "credit_note_no": None, "credit_note_date": None,
+                                    "claim_date": claimed}, AS_OF)
+    assert r["status"] == ALREADY_SUBMITTED
+    assert f"{days} days at 2026-09-30, {word} the 30-day limit" in r["reason"]
+
+
+def test_compare_different_qty_needs_person():
+    r = compare_with_register(79, {**REG, "qty_claimed": 76}, AS_OF)
+    assert r["status"] == NEEDS_PERSON and r["code"] == "quantity_differs"
+    assert "for 76 packs (Credited); this message says 79" in r["reason"]
+
+
+def test_compare_same_qty_rejected_needs_person():
+    r = compare_with_register(206, {**REG, "status": "Rejected"}, AS_OF)
+    assert r["status"] == NEEDS_PERSON and r["code"] == "rejected_before"
+
+
+def test_fmt_inr():
+    assert fmt_inr(16216) == "16,216.00" and fmt_inr(1039214.4) == "10,39,214.40"
+    assert fmt_inr(3141.6) == "3,141.60" and fmt_inr(0) == "0.00"

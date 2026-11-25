@@ -179,7 +179,7 @@ def test_stockist_name_never_a_key(store):
 # @tool wrappers (agent/tools.py)
 # =========================================================================== #
 
-TOOLS = [tools.register_claim, tools.email, tools.stockist, tools.batch, tools.sku,
+TOOLS = [tools.register_claim, tools.email, tools.stockist, tools.batch, tools.sku, tools.claims_on_invoice,
          tools.invoice, tools.as_of, tools.packs_invoiced, tools.claims_on, tools.claim_numbers]
 
 
@@ -242,3 +242,12 @@ def test_indexed_tools_match_a_full_column_filter(store):
 def test_claim_numbers():
     assert len(tools.claim_numbers.invoke({"status": "Pending"})) == 360
     assert len(tools.claim_numbers.invoke({})) == len(d.get_store().claims)
+
+
+def test_claims_on_invoice_finds_register_claims_by_invoice_and_batch():
+    found = tools.claims_on_invoice.invoke({"invoice_ref": "inv-s01/2411/020676",
+                                            "batch_no": "d2400104"})
+    assert [c["claim_no"] for c in found] == ["CLM-2604-01463", "CLM-2605-04451"]
+    assert tools.claims_on_invoice.invoke({"invoice_ref": "INV/S01/2411/020676",
+                                           "batch_no": "Z0000000"}) == []
+    assert isinstance(tools.claims_on_invoice, BaseTool)

@@ -10,7 +10,22 @@ const pendingBtn = document.querySelector("#pending-btn");
 const stateBox = document.querySelector("#state");
 const resultBox = document.querySelector("#result");
 
-const STATUS_LABEL = { PASS: "Pass", NEEDS_PERSON: "Needs a person", NOT_FOUND: "Not found" };
+const STATUS_LABEL = {
+  PASS: "Pass",
+  NEEDS_PERSON: "Needs a person",
+  NOT_FOUND: "Not found",
+  NOT_ELIGIBLE: "Not eligible",
+  ALREADY_SUBMITTED: "Already submitted",
+  ELIGIBLE_IF_RECEIVED_BY: "Eligible if received by",
+  NOT_SUPPORTED: "Not supported",
+  REJECTED: "Rejected",
+};
+const INTENT_LABEL = { CLAIM: "a claim", ORDER_ELIGIBILITY: "an order question", OTHER: "something else" };
+
+function statusLabel(r) {
+  const label = STATUS_LABEL[r.status] || r.status;
+  return r.status === "ELIGIBLE_IF_RECEIVED_BY" && r.deadline ? `${label} ${r.deadline.date}` : label;
+}
 const CHECK_LABEL = {
   window: "Window",
   invoice: "Invoice reference",
@@ -147,12 +162,24 @@ function renderClaim(r) {
     ["Claimed", f.claim_date],
     ["Value", r.value_inr != null ? inr.format(r.value_inr) : null],
   ].filter(([, v]) => v);
+  const intake = r.intake || {};
+  const understood = intake.intent
+    ? `Understood as ${INTENT_LABEL[intake.intent] || intake.intent}` +
+      (intake.confidence ? ` (${intake.confidence} confidence)` : "") +
+      (intake.reason ? `: ${intake.reason}` : ".") +
+      (intake.how && intake.how.startsWith("code") ? " Read by code; no model needed." : "")
+    : null;
   resultBox.append(el("section", { class: "card decision" },
-    el("span", { class: `badge badge-${r.status}` }, STATUS_LABEL[r.status] || r.status),
+    el("span", { class: `badge badge-${r.status}` }, statusLabel(r)),
     el("p", { class: "recommendation" }, withClaimLinks(r.recommendation || "")),
     el("p", { class: "decided-by" }, `Decided by: ${r.decided_by || "Commercial Finance"}`),
     r.ask ? el("div", { class: "ask", role: "alert" }, r.ask) : null,
+    (r.hints || []).map((h) => el("div", { class: "ask" }, h)),
+    r.register ? el("div", { class: "register" }, withClaimLinks(r.register.text)) : null,
+    r.deadline ? el("div", { class: "register" }, `Deadline: ${r.deadline.text} (${r.deadline.clause})`) : null,
     facts.length ? el("ul", { class: "facts" }, facts.map(([k, v]) => el("li", {}, `${k} `, el("b", {}, v)))) : null,
+    understood ? el("p", { class: "cite" }, understood) : null,
+    intake.email_received_on ? el("p", { class: "cite" }, `Email received on ${intake.email_received_on}.`) : null,
   ));
 
   // 2 checks
@@ -277,7 +304,7 @@ function renderBatch(r) {
         el("td", { "data-label": "Claim" },
           el("button", { type: "button", class: "linklike", onclick: () => checkId(c.claim_no) }, c.claim_no)),
         el("td", { "data-label": "Decision" },
-          el("span", { class: `mini-badge badge-${c.status}` }, STATUS_LABEL[c.status] || c.status)),
+          el("span", { class: `mini-badge badge-${c.status}` }, statusLabel(c))),
         el("td", { "data-label": "Reasons" },
           c.reason_codes.length ? c.reason_codes.map((k) => labels[k] || k).join("; ") : "—",
           c.credit_note_overdue ? el("div", { class: "cite" }, `Credit note overdue: ${c.credit_note_days} days`) : null),

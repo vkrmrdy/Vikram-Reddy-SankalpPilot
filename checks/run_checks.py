@@ -3,7 +3,9 @@
     python checks/run_checks.py          # placeholder model (offline, recorded outputs)
     python checks/run_checks.py --live   # the configured model (OPENROUTER_API_KEY)
 
-Each row names its flow, its input (JSON) and what must hold:
+Each row names its flow (claim_check or intake: a label for the report; every input goes
+through the same /api/ask pipeline), its input (JSON; {"message": "x", "repeat": 6000} builds
+a 6,000-character message) and what must hold:
   expect_status     exact status
   expect_lines      exact {check name: outcome}; {} means no checks ran
   expect_fields     these response fields equal these values
@@ -33,6 +35,14 @@ def _setup(live: bool) -> None:
     os.environ.setdefault("AUDIT_LOG_PATH",
                           str(Path(tempfile.gettempdir()) / "sankalp_check_audit.jsonl"))
     sys.path.insert(0, str(ROOT))
+
+
+def _input(cell: str) -> dict:
+    """The row's input; {"message": "x", "repeat": N} becomes "x" repeated N times."""
+    inp = json.loads(cell)
+    if "repeat" in inp:
+        inp["message"] = inp["message"] * int(inp.pop("repeat"))
+    return inp
 
 
 def check_row(row: dict, resp: dict) -> list[str]:
@@ -68,12 +78,12 @@ def main(argv: list[str]) -> int:
 
     rows = list(csv.DictReader(CHECK_SET.open(encoding="utf-8", newline="")))
     failed = 0
-    print(f"{'id':5}{'flow':13}{'status':14}result")
+    print(f"{'id':5}{'flow':13}{'status':25}result")
     for row in rows:
-        resp = handle_ask({"request_type": row["flow"], "input": json.loads(row["input"])})
+        resp = handle_ask({"request_type": "claim_check", "input": _input(row["input"])})
         misses = check_row(row, resp)
         failed += bool(misses)
-        print(f"{row['id']:5}{row['flow']:13}{resp.get('status', '?'):14}"
+        print(f"{row['id']:5}{row['flow']:13}{resp.get('status', '?'):25}"
               f"{'ok' if not misses else 'FAIL'}")
         for m in misses:
             print(f"       - {m}")

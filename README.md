@@ -8,11 +8,14 @@ claim, raises a credit note, sends an email, or writes to `data/`.
 ## Run
 
 ```powershell
-python -m pip install -r requirements.txt
-python -m uvicorn app:app --reload        # then open http://127.0.0.1:8000
-python -m pytest -q                       # tests, offline (placeholder model)
-python checks/run_checks.py               # the 14 hand-checked cases
+python -m venv .venv                      # once; every package is pinned in requirements.txt
+.venv\Scripts\python -m pip install -r requirements.txt
+.venv\Scripts\python -m uvicorn app:app --reload   # then open http://127.0.0.1:8000
+.venv\Scripts\python -m pytest -q                  # tests, offline (placeholder model)
+.venv\Scripts\python checks/run_checks.py          # the 57 hand-checked cases
 ```
+
+Run the tests in `.venv`, so they use the same pinned packages as the deployed site.
 
 ## Project structure
 

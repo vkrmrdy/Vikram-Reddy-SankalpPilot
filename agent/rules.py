@@ -503,33 +503,45 @@ def _not_in_annexure(name: str, code: str) -> dict:
                                    "checked.", "Annexure B", 5)
 
 
-def check_scheme_moq(ordered: int | None, scheme_month: date, purchases: dict[str, int],
-                     data_start: date = cfg.DATA_START) -> dict:
-    """Annex B p5: the minimum order is 1.5 x the stockist's average monthly purchase (paid +
-    free) of that SKU over the three calendar months before the scheme month. Met if the
-    scheme order's ordered quantity >= MOQ."""
+def moq_base(scheme_month: date, purchases: dict[str, int],
+             data_start: date = cfg.DATA_START) -> dict:
+    """Annex B p5: the minimum order (MOQ) for a scheme month is 1.5 x the stockist's average
+    monthly purchase (paid + free) of that SKU over the three calendar months before it.
+    Returns {months, average, moq, missing, shown}; moq is None when a month is before the
+    data starts (missing lists those months)."""
     p, n = cfg.SCHEME_MOQ_MULTIPLIER, cfg.SCHEME_MOQ_MONTHS.value
     months = months_before(scheme_month, n)
     figures = [{"month": month_key(m), "packs": purchases.get(month_key(m), 0)} for m in months]
     first = date(data_start.year, data_start.month, 1)
     missing = [_month_name(m) for m in months if m < first]
+    shown = ", ".join(f"{_month_name(m)} {fmt_int(f['packs'])}" for m, f in zip(months, figures))
     if missing:
+        return {"months": figures, "average": None, "moq": None, "missing": missing,
+                "shown": shown, "first": _month_name(first)}
+    total = sum(f["packs"] for f in figures)
+    return {"months": figures, "average": total / n,
+            "moq": p.value * total / n,  # multiply first: 1.5 x 2,074 / 3 = 1,037.0 exactly
+            "missing": [], "shown": shown, "first": _month_name(first)}
+
+
+def check_scheme_moq(ordered: int | None, scheme_month: date, purchases: dict[str, int],
+                     data_start: date = cfg.DATA_START) -> dict:
+    """Annex B p5: met if the scheme order's ordered quantity >= the minimum order."""
+    p = cfg.SCHEME_MOQ_MULTIPLIER
+    b = moq_base(scheme_month, purchases, data_start)
+    if b["missing"]:
         return _finding("moq", UNKNOWN, f"MOQ cannot be checked: purchase history starts "
-                        f"{_month_name(first)} ({', '.join(missing)} missing).", p.section,
-                        p.page, months=figures, average=None, moq=None, ordered=ordered)
+                        f"{b['first']} ({', '.join(b['missing'])} missing).", p.section,
+                        p.page, months=b["months"], average=None, moq=None, ordered=ordered)
     if ordered is None:
         return _finding("moq", UNKNOWN, "MOQ cannot be checked: the ordered quantity is not "
-                        "known.", p.section, p.page, months=figures, average=None, moq=None,
+                        "known.", p.section, p.page, months=b["months"], average=None, moq=None,
                         ordered=None)
-    total = sum(f["packs"] for f in figures)
-    average = total / n
-    moq = p.value * total / n  # multiply first: 1.5 x 2,074 / 3 = 1,037.0 exactly
-    met = ordered >= moq
-    shown = ", ".join(f"{_month_name(m)} {fmt_int(f['packs'])}" for m, f in zip(months, figures))
-    reason = (f"Ordered {fmt_int(ordered)} vs MOQ {fmt_dec(moq, 1)} ({p.value} x average "
-              f"{fmt_dec(average, 2)} of {shown}): {'met' if met else 'not met'}.")
-    return _finding("moq", PASS if met else FAIL, reason, p.section, p.page, months=figures,
-                    average=round(average, 2), moq=round(moq, 1), ordered=ordered)
+    met = ordered >= b["moq"]
+    reason = (f"Ordered {fmt_int(ordered)} vs MOQ {fmt_dec(b['moq'], 1)} ({p.value} x average "
+              f"{fmt_dec(b['average'], 2)} of {b['shown']}): {'met' if met else 'not met'}.")
+    return _finding("moq", PASS if met else FAIL, reason, p.section, p.page, months=b["months"],
+                    average=round(b["average"], 2), moq=round(b["moq"], 1), ordered=ordered)
 
 
 def check_scheme_terms(code: str, lines: list[dict]) -> dict:
@@ -609,8 +621,9 @@ def scheme_order(code: str, scheme_lines: list[dict], purchases: dict[str, int],
     text = (f"{code} ({', '.join(dates)}): ordered {ordered}, paid {fmt_int(t['paid'])}, free "
             f"{fmt_int(t['free'])}"
             + (f"; free value INR {fmt_inr(free_value)} at PTS." if free_value is not None else "."))
-    return {
-        "scheme_code": code, "circular": s.circular if s else None,
+    row = {
+        "scheme_code": code, "sku_code": scheme_lines[0]["sku_code"],
+        "circular": s.circular if s else None,
         "tier": s.tier if s else None, "scheme_month": month_key(month) if month else None,
         "dates": dates,
         "invoices": t["invoices"], "ordered": t["ordered"], "paid": t["paid"], "free": t["free"],
@@ -624,6 +637,8 @@ def scheme_order(code: str, scheme_lines: list[dict], purchases: dict[str, int],
             scheme_stock_norm(),
         ],
     }
+    row["eligibility"] = order_eligibility(row)
+    return row
 
 
 def scheme_orders(lines: list[dict], pts_inr: float | None, start: date | None = None,
@@ -637,6 +652,129 @@ def scheme_orders(lines: list[dict], pts_inr: float | None, start: date | None =
             by_code.setdefault(ln["scheme_code"], []).append(ln)
     rows = [scheme_order(code, group, purchases, pts_inr) for code, group in by_code.items()]
     return sorted(rows, key=lambda r: r["dates"][0])
+
+
+# --- scheme eligibility (CO-POL-014 §4.2, §4.5, Annexure B) ------------------------ #
+# An order earns the scheme when it falls in the circular's window, the SKU is on the
+# circular, and the ordered quantity is at least the minimum order (Annexure B). §4.5 (no
+# scheme above 2.5 months of stock) cannot be checked: secondary sales are not received, and
+# the policy's own note says the RSM confirms it with the stockist. So the best the data can
+# say is "eligible on the data", with §4.5 left to the RSM.
+
+ELIGIBLE, CANNOT_CHECK = "ELIGIBLE", "CANNOT_CHECK"
+ELIGIBLE_WITH_MIN_ORDER = "ELIGIBLE_WITH_MIN_ORDER"  # no order yet: eligible from this quantity
+
+
+def rsm_confirms_stock_norm() -> str:
+    p = cfg.SCHEME_STOCK_NORM_MONTHS
+    return (f"{p.section} stock norm cannot be verified from the data; the RSM confirms it with "
+            f"the stockist ({p.cite()}).")
+
+
+def min_packs(moq: float) -> int:
+    """The smallest whole order that meets the minimum: 714.5 -> 715 packs."""
+    return int(-(-moq // 1))
+
+
+def order_eligibility(scheme_row: dict) -> dict:
+    """Was this scheme order eligible (Annexure B)? In the window with the SKU on the circular,
+    and ordered >= the minimum order -> ELIGIBLE on the data (§4.5 left to the RSM). Outside
+    the window or below the minimum -> NOT_ELIGIBLE, with any free packs given on it."""
+    by = {c["name"]: c for c in scheme_row["checks"]}
+    moq, window = by["moq"], by["window"]
+    free_flag = None
+    if window["outcome"] == FAIL:
+        verdict, reason = NOT_ELIGIBLE, window["reason"]
+    elif moq["outcome"] == FAIL:
+        verdict = NOT_ELIGIBLE
+        reason = (f"Ordered {fmt_int(moq['ordered'])}, below the minimum order of "
+                  f"{fmt_dec(moq['moq'], 1)} (Annexure B).")
+    elif UNKNOWN in (moq["outcome"], window["outcome"]):
+        verdict = CANNOT_CHECK
+        reason = moq["reason"] if moq["outcome"] == UNKNOWN else window["reason"]
+    else:
+        verdict = ELIGIBLE
+        reason = (f"Eligible on the data: ordered {fmt_int(moq['ordered'])}, at least the minimum "
+                  f"order of {fmt_dec(moq['moq'], 1)}, within the circular's window and SKU list. "
+                  + rsm_confirms_stock_norm())
+    if verdict == NOT_ELIGIBLE and scheme_row["free"]:
+        value = scheme_row["free_value_inr"]
+        free_flag = (f"{fmt_int(scheme_row['free'])} free packs"
+                     + (f" (INR {fmt_inr(value)} at PTS)" if value is not None else "")
+                     + " were given on an order that did not qualify.")
+    return {"verdict": verdict, "reason": reason, "free_on_ineligible": free_flag}
+
+
+def current_circular(sku_code: str, as_of: date):
+    """The latest Annexure B circular that lists this SKU and has opened by as_of, or None."""
+    found = [s for s in cfg.SCHEME_REGISTER.values()
+             if sku_code in s.skus and s.valid_from <= as_of]
+    return max(found, key=lambda s: s.valid_from) if found else None
+
+
+def scheme_eligibility(sku_code: str, lines: list[dict], as_of: date,
+                       pts_inr: float | None) -> dict:
+    """Is this stockist eligible for the current scheme on this SKU, as at as_of? lines: the
+    stockist's order lines of this SKU (every date). Returns {verdict, text, ...}."""
+    head = f"As at {_d(as_of)}"
+    s = current_circular(sku_code, as_of)
+    base = {"as_of": as_of, "sku_code": sku_code, "stock_norm": rsm_confirms_stock_norm(),
+            "doc": cfg.POLICY_REF}
+    if s is None:
+        return {**base, "verdict": NOT_ELIGIBLE, "scheme_code": None,
+                "clause": "§4.2 / Annexure B", "page": 2,
+                "text": f"{head}: {sku_code} is not on any quarter-end scheme circular "
+                        "(Annexure B), so no scheme applies to it."}
+    paid_per, free_per = cfg.SCHEME_TERMS[s.code]
+    month = date(s.valid_from.year, s.valid_from.month, 1)
+    b = moq_base(month, purchases_by_month(lines))
+    is_open = as_of <= s.valid_to
+    window = (f"{_d(s.valid_from)} to {_d(s.valid_to)}, "
+              + ("open" if is_open else f"closed on {_d(s.valid_to)}"))
+    about = (f"{sku_code} is on {s.code} (circular {s.circular}, {paid_per} + {free_per} free), "
+             f"window {window}")
+    out = {**base, "scheme_code": s.code, "circular": s.circular,
+           "terms": f"{paid_per} + {free_per} free", "valid_from": s.valid_from,
+           "valid_to": s.valid_to, "window_open": is_open, "months": b["months"],
+           "average": round(b["average"], 2) if b["average"] is not None else None,
+           "min_order": round(b["moq"], 1) if b["moq"] is not None else None,
+           "min_packs": min_packs(b["moq"]) if b["moq"] is not None else None,
+           "clause": "Annexure B", "page": s.page, "order": None}
+    minimum = (f"Minimum order {fmt_dec(b['moq'], 1)} packs ({cfg.SCHEME_MOQ_MULTIPLIER.value} x "
+               f"average {fmt_dec(b['average'], 2)} of {b['shown']})" if b["moq"] is not None
+               else f"The minimum order cannot be worked out: purchase history starts "
+                    f"{b['first']} ({', '.join(b['missing'])} missing)")
+    placed = [ln for ln in lines if ln["scheme_code"] == s.code]
+    if placed:
+        row = scheme_order(s.code, placed, purchases_by_month(lines), pts_inr)
+        e = row["eligibility"]
+        out["order"] = {"dates": row["dates"], "ordered": row["ordered"], "paid": row["paid"],
+                        "free": row["free"], "free_on_ineligible": e["free_on_ineligible"]}
+        return {**out, "verdict": e["verdict"],
+                "text": f"{head}: {about}. {minimum}. Order under {s.code} on "
+                        f"{', '.join(row['dates'])}: {e['reason']}"
+                        + (f" {e['free_on_ineligible']}" if e["free_on_ineligible"] else "")}
+    if b["moq"] is None:
+        return {**out, "verdict": CANNOT_CHECK, "text": f"{head}: {about}. {minimum}."}
+    if is_open:
+        return {**out, "verdict": ELIGIBLE_WITH_MIN_ORDER,
+                "text": f"{head}: {about}. {minimum}. No order under {s.code} yet: an order of "
+                        f"at least {fmt_int(min_packs(b['moq']))} packs dated by "
+                        f"{_d(s.valid_to)} qualifies. {rsm_confirms_stock_norm()}"}
+    return {**out, "verdict": NOT_ELIGIBLE,
+            "text": f"{head}: {about}. No order was placed under {s.code}, and the next circular "
+                    "is not in Annexure B yet, so no scheme is open."}
+
+
+VERDICT_LABEL = {ELIGIBLE: "eligible on the data",
+                 ELIGIBLE_WITH_MIN_ORDER: "eligible with a minimum order",
+                 NOT_ELIGIBLE: "not eligible", CANNOT_CHECK: "cannot be checked"}
+
+
+def eligibility_counts(verdicts: list[str]) -> str:
+    """'eligible on the data 4, not eligible 14' (only the verdicts that occur)."""
+    return ", ".join(f"{label} {verdicts.count(v)}" for v, label in VERDICT_LABEL.items()
+                     if verdicts.count(v))
 
 
 # --- C returns ------------------------------------------------------------------ #
@@ -734,3 +872,205 @@ def sku_summary(lines: list[dict], claims: list[dict]) -> list[dict]:
             rows[c["sku_code"]]["packs_returned"] += c["qty_claimed"] or 0
     return [{**{k: v for k, v in r.items() if k != "scheme_codes"},
              "scheme_orders": len(r["scheme_codes"])} for _, r in sorted(rows.items())]
+
+
+# --- every scheme rule in the policy, for a stockist (one SKU or all) ----------- #
+# CO-POL-014 §2.4, §4.1-§4.6, Annexure B and §8.3, each checked on this stockist's own data.
+# A rule the data cannot answer says so (UNKNOWN); nothing is guessed.
+
+SCHEME_RULE_LABEL = {
+    "circular": "Quarter-end circulars only",
+    "free_with_scheme": "Free packs only on scheme lines",
+    "zero_value": "Free packs at zero value",
+    "price": "No net-rate deal or discount",
+    "window": "Inside the circular's window",
+    "sku_list": "SKU on the circular",
+    "moq": "Minimum order",
+    "terms": "Free-pack terms",
+    "stockist_only": "Only to the invoiced stockist",
+    "stock_norm": "Stock norm (2.5 months)",
+    "cap": "Quarterly cap and CFO approval",
+}
+
+
+def fy_quarter(d: date) -> str:
+    """Indian financial-year quarter: 2026-09-27 -> "FY27Q2" (April to June is Q1)."""
+    fy = d.year + 1 if d.month >= 4 else d.year
+    return f"FY{fy % 100:02d}Q{(d.month - 4) % 12 // 3 + 1}"
+
+
+def _listed(items: list[str], limit: int = 3) -> str:
+    more = f" and {len(items) - limit} more" if len(items) > limit else ""
+    return "; ".join(items[:limit]) + more
+
+
+def _rule(name: str, outcome: str, reason: str, policy: Policy, items: list | None = None,
+          **values) -> dict:
+    return _finding(name, outcome, reason, policy.section, policy.page, items=items or [],
+                    **values)
+
+
+def check_scheme_rules(stockist_code: str, lines: list[dict], rows: list[dict],
+                       master_pts: dict[str, float], schemes: list[dict],
+                       quarters: dict[str, dict]) -> list[dict]:
+    """Every scheme rule of the policy, on one stockist's data. lines: order lines; rows: the
+    invoice rows (tools.stockist_invoice_rows); master_pts: {sku_code: PTS}; schemes: scheme
+    orders (scheme_orders, each with its checks); quarters: the portfolio per quarter
+    (tools.portfolio_scheme_quarters). Returns one finding per rule, with the items that break it."""
+    out = []
+    scheme_lines = [ln for ln in lines if ln["scheme_code"]]
+    codes = sorted({ln["scheme_code"] for ln in scheme_lines})
+    reg = cfg.SCHEME_REGISTER
+
+    # §4.1 / §4.2 / §4.3: schemes only by circular; quarter-end only; approved (Annexure B)
+    bad = [c for c in codes if c not in reg]
+    out.append(_rule("circular", FAIL if bad else PASS,
+                     (f"{len(bad)} scheme codes are not in Annexure B." if bad else
+                      f"Every scheme order ({len(codes)} scheme codes) is on a quarter-end circular in "
+                      "Annexure B, approved by the National Sales Manager." if codes else
+                      "No scheme orders in the data."),
+                     cfg.SCHEME_DEFINITION, bad))
+
+    # §4.6: FOC lines carry the scheme code
+    bad = [f"{r['invoice_no']} {r['sku_code']}: {fmt_int(r['free'])} free"
+           for r in rows if r["free"] and not r["scheme_code"]]
+    free_total = sum(r["free"] for r in rows)
+    out.append(_rule("free_with_scheme", FAIL if bad else PASS,
+                     (f"Free packs on {len(bad)} lines with no scheme code." if bad else
+                      f"All {fmt_int(free_total)} free packs are on lines with a scheme code."),
+                     cfg.FOC_VALUED_AT, bad))
+
+    # §4.6: FOC billed at zero taxable value (net value = paid packs x PTS)
+    bad = [f"{r['invoice_no']} {r['sku_code']}: net INR {fmt_inr(r['net_value_inr'])} vs "
+           f"{fmt_int(r['paid'])} x {fmt_inr(r['pts_inr'])}"
+           for r in rows if r["net_value_inr"] is not None and r["pts_inr"] is not None
+           and abs(r["net_value_inr"] - r["paid"] * r["pts_inr"]) > 0.01]
+    out.append(_rule("zero_value", FAIL if bad else PASS,
+                     (f"{len(bad)} lines are not valued at the paid packs x PTS." if bad else
+                      "Free packs are billed at zero value: on every line the net value is the "
+                      "paid packs x PTS."), cfg.FOC_VALUED_AT, bad))
+
+    # §2.4 and §4.1: no price override, net-rate deal or off-invoice discount
+    bad = [f"{r['invoice_no']} {r['sku_code']}: PTS {fmt_inr(r['pts_inr'])} vs "
+           f"{fmt_inr(master_pts[r['sku_code']])}"
+           for r in rows if r["pts_inr"] is not None and r["sku_code"] in master_pts
+           and abs(r["pts_inr"] - master_pts[r["sku_code"]]) > 0.005]
+    out.append(_rule("price", FAIL if bad else PASS,
+                     (f"{len(bad)} lines are not billed at the master PTS." if bad else
+                      f"All {fmt_int(len(rows))} invoice lines are billed at the master PTS: no "
+                      "net-rate deal or off-invoice discount."), cfg.NO_PRICE_OVERRIDE, bad))
+
+    # Annexure B: dated inside the circular's window; SKU on its list
+    bad_window, bad_list = [], []
+    for ln in scheme_lines:
+        s = reg.get(ln["scheme_code"])
+        if s is None:
+            continue
+        if not (s.valid_from <= ln["invoice_date"] <= s.valid_to):
+            bad_window.append(f"{ln['invoice_no']} ({_d(ln['invoice_date'])}, {s.code}: "
+                              f"{_d(s.valid_from)} to {_d(s.valid_to)})")
+        if ln["sku_code"] not in s.skus:
+            bad_list.append(f"{ln['sku_code']} on {ln['invoice_no']} ({s.code})")
+    out.append(_rule("window", FAIL if bad_window else PASS,
+                     (f"{len(bad_window)} scheme lines are outside their circular's window."
+                      if bad_window else f"All {fmt_int(len(scheme_lines))} scheme lines are "
+                      "dated between the 22nd and the month-end of their circular's month."),
+                     cfg.SCHEME_VALID_FROM_DAY, bad_window))
+    out.append(_rule("sku_list", FAIL if bad_list else PASS,
+                     (f"{len(bad_list)} scheme lines are for an SKU not on their circular."
+                      if bad_list else
+                      "Every scheme line's SKU is on its circular's SKU list."),
+                     cfg.SCHEME_VALID_FROM_DAY, bad_list))
+
+    # §4.2 / Annexure B: minimum order (the newest orders listed first)
+    schemes = sorted(schemes, key=lambda x: (x["dates"][0], x["sku_code"]), reverse=True)
+    below, unknown, free_below, value_below = [], [], 0, 0.0
+    for s in schemes:
+        moq = {c["name"]: c for c in s["checks"]}["moq"]
+        if moq["outcome"] == FAIL:
+            below.append(f"{s['sku_code']} {s['scheme_code']} {s['dates'][0]}: ordered "
+                         f"{fmt_int(s['ordered'])} "
+                         f"< {fmt_dec(moq['moq'], 1)}")
+            free_below += s["free"]
+            value_below += s["free_value_inr"] or 0
+        elif moq["outcome"] == UNKNOWN:
+            unknown.append(f"{s['sku_code']} {s['scheme_code']} {s['dates'][0]}")
+    if below:
+        outcome = FAIL
+        reason = (f"Below the minimum order on {len(below)} of {len(schemes)} scheme orders, with "
+                  f"{fmt_int(free_below)} free packs (INR {fmt_inr(value_below)} at PTS) given on "
+                  "them.")
+    elif unknown:
+        outcome, reason = UNKNOWN, (f"No scheme order below the minimum; {len(unknown)} cannot be "
+                                    "checked (history before Apr 2024).")
+    else:
+        outcome = PASS
+        reason = (f"All {len(schemes)} scheme orders meet the minimum order." if schemes
+                  else "No scheme orders in the data.")
+    if below and unknown:
+        reason += f" {len(unknown)} more cannot be checked (history before Apr 2024)."
+    out.append(_rule("moq", outcome, reason, cfg.SCHEME_MOQ_MULTIPLE, below + unknown,
+                     free_on_orders_below=free_below, value_on_orders_below=round(value_below, 2)))
+
+    # Annexure B: free packs per the "10 + n free" terms
+    above = []
+    excess = 0
+    for s in schemes:
+        t = {c["name"]: c for c in s["checks"]}["terms"]
+        if t["outcome"] == FAIL:
+            above.append(f"{s['sku_code']} {s['scheme_code']} {s['dates'][0]}: "
+                         f"{fmt_int(t['free_given'])} free vs "
+                         f"{fmt_int(t['free_by_terms'])} by terms")
+            excess += t["excess"]
+    out.append(_rule("terms", FAIL if above else PASS,
+                     (f"Free packs above the terms on {len(above)} of {len(schemes)} scheme orders, "
+                      f"{fmt_int(excess)} packs in all." if above else
+                      "Free packs never exceed the circular's terms." if schemes else
+                      "No scheme orders in the data."),
+                     cfg.SCHEME_VALID_FROM_DAY, above, excess_packs=excess))
+
+    # §8.3: no scheme to anyone other than the stockist invoiced
+    others = sorted({r["stockist_code"] for r in rows if r["free"]} - {stockist_code})
+    out.append(_rule("stockist_only", FAIL if others else PASS,
+                     (f"Free packs invoiced to {len(others)} other stockists." if others else
+                      f"Every free pack was invoiced to {stockist_code} itself; the invoices show "
+                      "no scheme to another party."), cfg.NO_CREDIT_TO_OTHER_PARTY, others))
+
+    # §4.5: never checkable from the data
+    p = cfg.SCHEME_STOCK_NORM_MONTHS
+    out.append(_rule("stock_norm", UNKNOWN, f"Cannot be verified from the data: {p.section} "
+                     "compares closing stock with average secondary sales, which are not received "
+                     "for this portfolio. The RSM confirms it with the stockist.", p))
+
+    # §4.4 and §4.3: portfolio cap per quarter; above it the CFO's approval is needed
+    cap = cfg.SCHEME_CAP_PCT_OF_SALES.value
+    over = []
+    for q in sorted({c[3:9] for c in codes if c in reg}):
+        v = quarters.get(q)
+        if v and v["sales_inr"] and v["free_inr"] / v["sales_inr"] > cap:
+            over.append(f"{q} {100 * v['free_inr'] / v['sales_inr']:.2f}%")
+    out.append(_rule("cap", UNKNOWN if over else PASS,
+                     (f"In {len(over)} of this stockist's scheme quarters the portfolio's free goods "
+                      f"were above {cfg.SCHEME_CAP_PCT.value:.0f}% of primary sales ({_listed(over, 10)}). "
+                      f"{cfg.SCHEME_APPROVAL.section} then needs the CFO's approval, which is not in "
+                      "the data. The cap is for the whole portfolio, not this stockist alone."
+                      if over else f"In every quarter of this stockist's scheme orders the "
+                      f"portfolio's free goods stayed within {cfg.SCHEME_CAP_PCT.value:.0f}% of "
+                      "primary sales." if codes else "No scheme orders in the data."),
+                     cfg.SCHEME_CAP_PCT_OF_SALES, over))
+    return out
+
+
+def scheme_rules_summary(checks: list[dict]) -> str:
+    """'Scheme rules: 7 met; 2 broken (minimum order, free-pack terms); 2 cannot be checked
+    (stock norm, CFO approval above the cap).'"""
+    def names(outcome):
+        return [SCHEME_RULE_LABEL[c["name"]][0].lower() + SCHEME_RULE_LABEL[c["name"]][1:]
+                for c in checks if c["outcome"] == outcome]
+    met, broken, unknown = names(PASS), names(FAIL), names(UNKNOWN)
+    parts = [f"{len(met)} met"]
+    if broken:
+        parts.append(f"{len(broken)} broken ({', '.join(broken)})")
+    if unknown:
+        parts.append(f"{len(unknown)} cannot be checked ({', '.join(unknown)})")
+    return f"Scheme rules ({len(checks)}, {cfg.POLICY_DOC}): " + "; ".join(parts) + "."

@@ -296,3 +296,25 @@ td.code { white-space: nowrap; overflow-wrap: normal; }  /* SKU, claim and batch
   .stack.compact td:first-child { font-weight: 700; }
   .stack.compact td.num { white-space: normal; }  /* let long labels such as "Packs returned" wrap */
 }
+
+/* --- scheme eligibility ---------------------------------------------------- */
+.badge-ELIGIBLE { color: var(--pass); background: var(--pass-bg); }
+.badge-ELIGIBLE_WITH_MIN_ORDER { color: var(--pass); background: var(--pass-bg); border: 1px dashed var(--pass); }
+.badge-CANNOT_CHECK { color: var(--hold); background: var(--hold-bg); }
+.notice { display: grid; gap: 8px; border-left: 6px solid var(--border); }
+.notice h2 { margin: 0; }
+.notice-ELIGIBLE, .notice-ELIGIBLE_WITH_MIN_ORDER { border-left-color: var(--pass); }
+.notice-NOT_ELIGIBLE { border-left-color: var(--fail); }
+.notice-CANNOT_CHECK { border-left-color: var(--hold); }
+.notice-SUMMARY { border-left-color: var(--accent); }
+.notice-text { margin: 0; overflow-wrap: anywhere; }
+.notice .cite, .notice .months { margin: 0; }
+.verdict-reason { margin: 0; font-size: 0.92rem; overflow-wrap: anywhere; }
+.flag {
+  background: var(--fail-bg); color: var(--fail); border-radius: 8px;
+  padding: 8px 12px; font-weight: 600; overflow-wrap: anywhere;
+}
+td .mini-badge { display: inline-block; }
+.rules { border-top: 1px solid var(--border); padding-top: 10px; }
+.rules > summary { cursor: pointer; font-weight: 700; margin-bottom: 10px; overflow-wrap: anywhere; }
+.rule-items { margin: 4px 0; padding-left: 18px; font-size: 0.88rem; overflow-wrap: anywhere; }

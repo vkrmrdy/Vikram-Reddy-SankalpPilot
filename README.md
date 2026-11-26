@@ -54,6 +54,21 @@ orders (minimum order, free-pack terms, window and SKU list, CO-POL-014 §4 and 
 received on scheme. A stockist alone lists one row per SKU to pick from. Status `REPORT`, or
 `REJECTED` / `NOT_FOUND` for bad or unknown codes. It never places or changes an order.
 
+Scheme eligibility (as at the data date, 30 Sep 2026): the report says whether the stockist is
+eligible for the current circular on the SKU (Annexure B: SKU on the circular, inside its window,
+ordered at least 1.5 x the average monthly purchase of the previous three months), and gives each
+past scheme order a verdict: `ELIGIBLE` (on the data), `ELIGIBLE_WITH_MIN_ORDER` (no order yet;
+shows the minimum), `NOT_ELIGIBLE` or `CANNOT_CHECK`. Free packs given on an order that did not
+qualify are flagged. §4.5 cannot be checked from the data; the RSM confirms it with the stockist.
+
+Every report (a stockist alone, or with an SKU) also checks all 11 scheme rules of CO-POL-014 on
+the stockist's own invoices: quarter-end circulars only (§4.1), free packs only on scheme lines
+and at zero value (§4.6), no net-rate deal or discount (§2.4), the circular's window and SKU list
+(Annexure B), the minimum order and the "10 + n free" terms (§4.2, Annexure B), only the invoiced
+stockist (§8.3), the stock norm (§4.5, cannot be checked) and the quarterly 3% cap with the CFO's
+approval above it (§4.4, §4.3; the approval is not in the data). Each rule shows met, broken or
+cannot be checked, with its clause, page and the orders that break it.
+
 Every input is checked (15 to 5,000 characters), then classified by the model (CLAIM,
 ORDER_ELIGIBILITY, STOCKIST_SALES, OTHER), then routed; a bare claim number or email ID needs no model.
 A claim is identified (claim number; stockist + batch; invoice + batch) before its

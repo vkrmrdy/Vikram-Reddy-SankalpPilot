@@ -937,6 +937,9 @@ class SalesState(TypedDict, total=False):
     history: dict | None   # A, written by order_history
     schemes: list | None   # B, written by scheme_orders
     returned: dict | None  # C, written by returns
+    eligibility: dict | None  # the scheme-eligibility notice, as at the data date, with every
+                              # scheme rule of the policy checked on this stockist's data
+    invoice_rows: list     # invoice rows of this stockist (+ SKU): price, value, free, scheme
     status: str | None     # REJECTED | NOT_FOUND when it stops early, else REPORT
     reasons: Annotated[list, operator.add]
     reason_codes: Annotated[list, operator.add]
@@ -1027,12 +1030,35 @@ def gather_sales(state: SalesState) -> dict:
         lines = tools.stockist_order_lines.invoke({"stockist_code": stk})
         claims = tools.stockist_claims.invoke({"stockist_code": stk})
         rows = rules.sku_summary(lines, claims)
+        invoice_rows = tools.stockist_invoice_rows.invoke({"stockist_code": stk})
+        as_of = tools.as_of.invoke({})
+        master_pts, schemes = {}, []
         for r in rows:
-            r["product_description"] = (tools.sku.invoke({"sku_code": r["sku_code"]}) or {}).get(
-                "product_description")
-        return {"lines": lines, "claims": claims, "summary": rows}
+            sku_row = tools.sku.invoke({"sku_code": r["sku_code"]}) or {}
+            sku_lines = [ln for ln in lines if ln["sku_code"] == r["sku_code"]]
+            r["product_description"] = sku_row.get("product_description")
+            master_pts[r["sku_code"]] = sku_row.get("pts_inr")
+            e = rules.scheme_eligibility(r["sku_code"], sku_lines, as_of, sku_row.get("pts_inr"))
+            r["scheme"] = {k: e.get(k) for k in ("verdict", "scheme_code", "min_order",
+                                                 "min_packs", "text")}
+            schemes += rules.scheme_orders(sku_lines, sku_row.get("pts_inr"))
+        checks = rules.check_scheme_rules(stk, lines, invoice_rows, master_pts, schemes,
+                                          tools.portfolio_scheme_quarters.invoke({}))
+        on_scheme = [r for r in rows if r["scheme"]["scheme_code"]]
+        eligible = sum(1 for r in on_scheme
+                       if r["scheme"]["verdict"] in (rules.ELIGIBLE, rules.ELIGIBLE_WITH_MIN_ORDER))
+        counts = rules.eligibility_counts([r["scheme"]["verdict"] for r in rows])
+        notice = {"as_of": as_of, "stock_norm": rules.rsm_confirms_stock_norm(),
+                  "verdict": rules.ELIGIBLE if eligible else NOT_ELIGIBLE,
+                  "label": (f"Eligible on {eligible} of {len(on_scheme)} scheme SKUs" if eligible
+                            else "Not eligible on any SKU"),
+                  "text": f"Scheme eligibility as at {_jsonable(as_of)}, by SKU: {counts}.",
+                  "rules": checks, "rules_summary": rules.scheme_rules_summary(checks)}
+        return {"lines": lines, "claims": claims, "summary": rows, "eligibility": notice,
+                "invoice_rows": invoice_rows}
     sku, batch = state["sku"]["sku_code"], i["batch_no"]
     lines = tools.stockist_order_lines.invoke({"stockist_code": stk, "sku_code": sku})
+    invoice_rows = tools.stockist_invoice_rows.invoke({"stockist_code": stk, "sku_code": sku})
     claims = tools.stockist_claims.invoke({"stockist_code": stk, "sku_code": sku,
                                            "batch_no": batch})
     wanted = list(dict.fromkeys(([batch] if batch else [])
@@ -1044,7 +1070,8 @@ def gather_sales(state: SalesState) -> dict:
         note = rules.batch_not_invoiced_note(batch, stk, batch_rows[batch])
         if note:
             notes.append(f"{note} The {sku} history is shown.")
-    return {"lines": lines, "claims": claims, "batch_rows": batch_rows, "notes": notes}
+    return {"lines": lines, "claims": claims, "batch_rows": batch_rows, "notes": notes,
+            "invoice_rows": invoice_rows}
 
 
 # --- parallel: each section writes its own state key -------------------------- #
@@ -1057,10 +1084,22 @@ def order_history(state: SalesState) -> dict:
 
 
 def scheme_orders(state: SalesState) -> dict:
-    """B. One row per scheme code, with its checks (rules.scheme_orders)."""
-    i = state["inputs"]
-    return {"schemes": rules.scheme_orders(state["lines"], state["sku"].get("pts_inr"),
-                                           i["start"], i["end"])}
+    """B. One row per scheme code, with its checks and its eligibility verdict
+    (rules.scheme_orders); the notice for the current circular (rules.scheme_eligibility); and
+    every scheme rule of the policy on this stockist + SKU in the period (rules.check_scheme_rules)."""
+    i, sku, pts = state["inputs"], state["sku"]["sku_code"], state["sku"].get("pts_inr")
+    schemes = rules.scheme_orders(state["lines"], pts, i["start"], i["end"])
+    notice = rules.scheme_eligibility(sku, state["lines"], tools.as_of.invoke({}), pts)
+
+    def in_period(x):
+        return i["start"] <= x["invoice_date"] <= i["end"]
+    checks = rules.check_scheme_rules(
+        i["stockist_code"], [ln for ln in state["lines"] if in_period(ln)],
+        [r for r in state["invoice_rows"] if in_period(r)], {sku: pts}, schemes,
+        tools.portfolio_scheme_quarters.invoke({}))
+    return {"schemes": schemes,
+            "eligibility": {**notice, "rules": checks,
+                            "rules_summary": rules.scheme_rules_summary(checks)}}
 
 
 def returns(state: SalesState) -> dict:
@@ -1084,23 +1123,27 @@ def _sales_headline(state: SalesState) -> str:
     head = f"{stk['stockist_name']} ({stk['stockist_code']})"
     period = f"{_jsonable(i['start'])} to {_jsonable(i['end'])}"
     if state.get("mode") == "summary":
-        return f"{head}, {period}: bought {len(state['summary'])} SKUs."
+        return (f"{head}, {period}: bought {len(state['summary'])} SKUs. "
+                f"{state['eligibility']['text']} {state['eligibility']['rules_summary']}")
     sku, t, schemes = state["sku"], state["history"]["total"], state["schemes"]
     r = state["returned"]["totals"]
-    moq = [_by_check(s)["moq"]["outcome"] for s in schemes]
+    verdicts = [s["eligibility"]["verdict"] for s in schemes]
+    flagged = sum(1 for s in schemes if s["eligibility"]["free_on_ineligible"])
     above = sum(1 for s in schemes if _by_check(s)["terms"]["outcome"] == FAIL)
-    outside = sum(1 for s in schemes if _by_check(s)["window"]["outcome"] == FAIL)
     cut = sum(1 for s in schemes if s["supplied"] == 0)
     ordered = rules.fmt_int(t["ordered"]) if t["ordered"] is not None else "not known"
+    e = state["eligibility"]
+    now = (f"Current scheme ({e['scheme_code']}): {rules.VERDICT_LABEL[e['verdict']]}."
+           if e["scheme_code"] else "Not on any scheme circular.")
     return (f"{head}, {sku['sku_code']} {sku.get('product_description') or ''}, {period}: "
             f"{t['order_lines']} order lines; {ordered} packs ordered, "
-            f"{rules.fmt_int(t['supplied'])} supplied ({rules.fmt_int(t['free'])} free). "
-            f"{len(schemes)} scheme orders: minimum order met on {moq.count(PASS)}, not met on "
-            f"{moq.count(FAIL)}, cannot be checked on {moq.count(UNKNOWN)}; free packs above "
-            f"the terms on {above}; outside the circular on {outside}; nothing supplied on "
-            f"{cut}. Returns: {r['claims']} claims, {rules.fmt_int(r['packs_returned'])} packs, "
-            f"INR {rules.fmt_inr(r['credited_inr'])} credited. "
-            f"{rules.scheme_stock_norm()['reason']}")
+            f"{rules.fmt_int(t['supplied'])} supplied ({rules.fmt_int(t['free'])} free). {now} "
+            f"{e['rules_summary']} "
+            f"{len(schemes)} scheme orders: {rules.eligibility_counts(verdicts) or 'none'}; free "
+            f"packs given on {flagged} orders that did not qualify; free packs above the terms on "
+            f"{above}; nothing supplied on {cut}. Returns: {r['claims']} claims, "
+            f"{rules.fmt_int(r['packs_returned'])} packs, INR {rules.fmt_inr(r['credited_inr'])} "
+            f"credited. {rules.scheme_stock_norm()['reason']}")
 
 
 def _sales_evidence(state: SalesState) -> list[dict]:
@@ -1143,6 +1186,16 @@ def _sales_policy(schemes: list) -> list[dict]:
     for p in (config.STOCKIST_MARGIN, config.FOC_VALUED_AT, config.CNF_SHORT_SUPPLY_NO_BACKORDER,
               config.CLAIM_VALUED_AT):
         item = {"source": p.doc, "clause": p.section, "page": p.page}
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _rules_policy(notice: dict | None) -> list[dict]:
+    """The clause and page of every scheme rule checked."""
+    out = []
+    for c in (notice or {}).get("rules", []):
+        item = {"source": c["doc"], "clause": c["clause"], "page": c["page"]}
         if item not in out:
             out.append(item)
     return out
@@ -1192,12 +1245,14 @@ def build_sales_response(state: SalesState) -> dict:
         "scheme_orders": schemes if detail else None,                    # B
         "returns": state.get("returned") if detail else None,            # C
         "summary": state.get("summary"),
+        "scheme_eligibility": None if stopped else state.get("eligibility"),
         "stock_norm": rules.scheme_stock_norm()["reason"] if detail else None,
         "lines": [{"scheme_code": s["scheme_code"], **c} for s in schemes for c in s["checks"]],
         # summary mode: the counts per SKU come from primary_sales and expiry_claims for that
         # stockist + SKU; the rows are listed once the user picks an SKU
         "evidence": state.get("evidence", [])
-        + (_sales_evidence(state) + _sales_policy(schemes) if detail else []),
+        + (_sales_evidence(state) + _sales_policy(schemes) if detail else [])
+        + ([] if stopped else _rules_policy(state.get("eligibility"))),
         "notes": state.get("notes", []),
         "reasons": state.get("reasons", []),
         "reason_codes": list(dict.fromkeys(state.get("reason_codes", []))),
@@ -1206,6 +1261,9 @@ def build_sales_response(state: SalesState) -> dict:
         "explanation": None,
         "usage": llm.summarise(state.get("model_calls", [])),
     }
+    policy = [e for e in resp["evidence"] if "clause" in e]
+    resp["evidence"] = ([e for e in resp["evidence"] if "clause" not in e]
+                        + [e for n, e in enumerate(policy) if e not in policy[:n]])  # each clause once
     return {"response": _jsonable(resp)}
 
 
@@ -1217,9 +1275,12 @@ def _sales_facts(state: SalesState) -> dict:
                                              "to": resp["inputs"]["end"]},
              "notes": resp["notes"]}
     if resp["mode"] == "summary":
-        facts["skus"] = [{k: r[k] for k in ("sku_code", "product_description", "order_lines",
-                                            "scheme_orders", "free", "claims")}
+        facts["skus"] = [{**{k: r[k] for k in ("sku_code", "product_description", "order_lines",
+                                               "scheme_orders", "free", "claims")},
+                          "scheme_now": r["scheme"]["verdict"]}
                          for r in resp["summary"]]
+        facts["scheme_eligibility"] = resp["scheme_eligibility"]["text"]
+        facts["scheme_rules"] = resp["scheme_eligibility"]["rules_summary"]
         return facts
     t = resp["order_history"]["total"]
     facts["order_history"] = {k: t[k] for k in ("order_lines", "ordered", "paid", "free",
@@ -1231,6 +1292,10 @@ def _sales_facts(state: SalesState) -> dict:
         for s in resp["scheme_orders"]]
     facts["returns"] = resp["returns"]["totals"]
     facts["stock_norm"] = resp["stock_norm"]
+    facts["scheme_eligibility"] = resp["scheme_eligibility"]["text"]
+    facts["scheme_rules"] = resp["scheme_eligibility"]["rules_summary"]
+    for row, s in zip(facts["scheme_orders"], resp["scheme_orders"]):
+        row["eligibility"] = s["eligibility"]["verdict"]
     return facts
 
 

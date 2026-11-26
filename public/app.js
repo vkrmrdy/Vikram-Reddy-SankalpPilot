@@ -45,6 +45,25 @@ const CHECK_LABEL = {
   earlier: "Earlier claim",
   no_invoice_rule: "No-invoice rule",
 };
+const VERDICT_LABEL = {
+  ELIGIBLE: "Eligible on the data",
+  ELIGIBLE_WITH_MIN_ORDER: "Eligible with a minimum order",
+  NOT_ELIGIBLE: "Not eligible",
+  CANNOT_CHECK: "Cannot be checked",
+};
+const SCHEME_RULE_LABEL = {
+  circular: "Quarter-end circulars only",
+  free_with_scheme: "Free packs only on scheme lines",
+  zero_value: "Free packs at zero value",
+  price: "No net-rate deal or discount",
+  window: "Inside the circular's window",
+  sku_list: "SKU on the circular",
+  moq: "Minimum order",
+  terms: "Free-pack terms",
+  stockist_only: "Only to the invoiced stockist",
+  stock_norm: "Stock norm (2.5 months)",
+  cap: "Quarterly cap and CFO approval",
+};
 const SALES_CHECK_LABEL = {
   moq: "Minimum order (MOQ)",
   terms: "Free-pack terms",
@@ -55,6 +74,8 @@ const ICON = { PASS: "✓", FAIL: "✗", UNKNOWN: "?", NEEDS_PERSON: "?" };
 const CLAIM_ID = /(CLM-\d{4}-\d{5})/g;
 const inr = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 2 });
 const whole = new Intl.NumberFormat("en-IN");
+const dec = (x, places) => (x === null || x === undefined ? "—"
+  : new Intl.NumberFormat("en-IN", { minimumFractionDigits: places, maximumFractionDigits: places }).format(x));
 const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 const n = (x) => (x === null || x === undefined ? "—" : whole.format(x));
 const monthName = (key) => `${MONTHS[Number(key.slice(5, 7)) - 1]} ${key.slice(0, 4)}`; // "2026-09" -> "Sep 2026"
@@ -424,6 +445,7 @@ function renderSales(r) {
     intake.intent ? el("p", { class: "cite" }, `Understood as ${INTENT_LABEL[intake.intent] || intake.intent}` +
       (intake.reason ? `: ${intake.reason}` : ".")) : null,
   ));
+  if (r.scheme_eligibility) resultBox.append(eligibilityNotice(r.scheme_eligibility));
   if (r.mode === "summary") renderSkuSummary(r);
   if (r.mode === "detail") {
     renderHistory(r.order_history);
@@ -434,19 +456,63 @@ function renderSales(r) {
   resultBox.append(footer(r.usage, r.audit_id));
 }
 
+// The scheme-eligibility notice (CO-POL-014 §4, Annexure B), as at the data date. With one
+// SKU it judges the current circular; with no SKU it counts the verdicts per SKU.
+function eligibilityNotice(e) {
+  const v = e.verdict;
+  const facts = e.scheme_code ? [
+    ["Circular", `${e.scheme_code} (${e.circular}, ${e.terms})`],
+    ["Window", `${e.valid_from} to ${e.valid_to}, ${e.window_open ? "open" : "closed"}`],
+    ["Minimum order", e.min_order != null ? `${dec(e.min_order, 1)} packs (at least ${n(e.min_packs)})` : "cannot be worked out"],
+    ["Ordered", e.order ? `${n(e.order.ordered)} on ${e.order.dates.join(", ")}` : "no order yet"],
+  ] : [];
+  const ruleRows = e.rules || [];
+  return el("section", { class: `card notice notice-${v || "SUMMARY"}`, role: "status" },
+    el("h2", {}, "Scheme eligibility"),
+    v ? el("span", { class: `badge badge-${v}` }, e.label || VERDICT_LABEL[v] || v) : null,
+    el("p", { class: "notice-text" }, e.text),
+    facts.length ? el("ul", { class: "facts" }, facts.map(([k, x]) => el("li", {}, `${k} `, el("b", {}, x)))) : null,
+    (e.months || []).length && e.min_order != null
+      ? el("p", { class: "months" }, e.months.map((m) => `${monthName(m.month)}: ${n(m.packs)}`).join(" · ") +
+          ` → average ${dec(e.average, 2)} → minimum ${dec(e.min_order, 1)}`)
+      : null,
+    ruleRows.length ? null : el("p", { class: "cite" }, e.stock_norm),
+    e.clause ? el("p", { class: "cite" }, `${e.doc} ${e.clause}, p.${e.page}`) : null,
+    ruleRows.length ? el("details", { class: "rules", open: true },
+      el("summary", {}, e.rules_summary),
+      el("ul", { class: "checks" }, ruleRows.map((c) => checkItem(c, SCHEME_RULE_LABEL, ruleItems(c)))))
+      : null);
+}
+
+// The items that break a rule (or cannot be checked): the first five, then a count.
+function ruleItems(c) {
+  const items = c.items || [];
+  if (!items.length || items.every((x) => (c.reason || "").includes(x))) return null;  // already in the sentence
+  return el("ul", { class: "rule-items" },
+    items.slice(0, 5).map((x) => el("li", {}, x)),
+    items.length > 5 ? el("li", { class: "cite" }, `and ${items.length - 5} more`) : null);
+}
+
 // No batch or SKU given: one row per SKU; "Show" opens that SKU's report.
 function renderSkuSummary(r) {
   const stockist = (r.fields || {}).stockist_code;
   resultBox.append(section("SKUs this stockist bought",
     el("div", { class: "table-wrap" },
       el("table", { class: "stack compact" },
-        el("thead", {}, el("tr", {}, ["SKU", "Product", "Order lines", "Supplied", "Free", "Scheme orders", "Claims", "Packs returned"]
-          .map((h, i) => el("th", i > 1 ? { class: "num" } : {}, h)))),
+        el("thead", {}, el("tr", {}, ["SKU", "Product", "Scheme now", "Order lines", "Supplied", "Free", "Scheme orders", "Claims", "Packs returned"]
+          .map((h, i) => el("th", i > 2 ? { class: "num" } : {}, h)))),
         el("tbody", {}, (r.summary || []).map((row) => el("tr", {},
           el("td", { "data-label": "SKU", class: "code" },
             el("button", { type: "button", class: "linklike", title: `Show ${row.sku_code}`,
               onclick: () => showSales(stockist, row.sku_code) }, row.sku_code)),
           el("td", { "data-label": "Product", class: "wide" }, row.product_description || "—"),
+          el("td", { "data-label": "Scheme now", class: "wide" },
+            el("span", { class: `mini-badge badge-${row.scheme.verdict}`, title: row.scheme.text },
+              VERDICT_LABEL[row.scheme.verdict] || row.scheme.verdict),
+            row.scheme.scheme_code
+              ? el("div", { class: "cite" }, `${row.scheme.scheme_code}` +
+                  (row.scheme.min_packs != null ? ` · minimum ${n(row.scheme.min_packs)}` : ""))
+              : el("div", { class: "cite" }, "not on a circular")),
           el("td", { "data-label": "Order lines", class: "num" }, n(row.order_lines)),
           el("td", { "data-label": "Supplied", class: "num" }, n(row.supplied)),
           el("td", { "data-label": "Free", class: "num" }, n(row.free)),
@@ -484,14 +550,19 @@ function renderSchemes(list) {
   const months = (c) => (c.months || []).length
     ? el("p", { class: "months" },
         c.months.map((m) => `${monthName(m.month)}: ${n(m.packs)}`).join(" · ") +
-        (c.moq != null ? ` → average ${c.average} → MOQ ${c.moq}` : ""))
+        (c.moq != null ? ` → average ${dec(c.average, 2)} → MOQ ${dec(c.moq, 1)}` : ""))
     : null;
   resultBox.append(section("B  Scheme orders",
     list.length
       ? list.map((s) => el("article", { class: "scheme" },
           el("div", { class: "scheme-head" }, el("b", {}, s.scheme_code),
+            el("span", { class: `mini-badge badge-${s.eligibility.verdict}` },
+              VERDICT_LABEL[s.eligibility.verdict] || s.eligibility.verdict),
             el("span", { class: "cite" }, `circular ${s.circular || "—"} · ${s.dates.join(", ")}`)),
           el("p", { class: "scheme-text" }, s.text),
+          el("p", { class: "verdict-reason" }, s.eligibility.reason),
+          s.eligibility.free_on_ineligible
+            ? el("div", { class: "flag", role: "note" }, s.eligibility.free_on_ineligible) : null,
           (s.notes || []).map((x) => el("div", { class: "ask" }, x)),
           el("ul", { class: "checks" }, s.checks.map((c) =>
             checkItem(c, SALES_CHECK_LABEL, c.name === "moq" ? months(c) : null)))))

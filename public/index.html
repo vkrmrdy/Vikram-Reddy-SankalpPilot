@@ -10,66 +10,50 @@
     <header class="top">
       <div class="top-inner">
         <span class="brand">Sankalp pilot</span>
-        <nav class="tabs" role="tablist" aria-label="Flows">
-          <button class="tab is-active" id="tab-claims" role="tab" aria-selected="true"
-            aria-controls="panel-claims" type="button">Claims</button>
-          <button class="tab" id="tab-sales" role="tab" aria-selected="false"
-            aria-controls="panel-sales" type="button">Stockist sales</button>
-        </nav>
+        <span class="top-note">Claims and stockist sales</span>
       </div>
     </header>
 
     <main class="container">
-      <section class="card" id="panel-claims" role="tabpanel" aria-labelledby="claims-title">
-        <h1 id="claims-title">Claim check</h1>
+      <section class="card" aria-labelledby="ask-title">
+        <h1 id="ask-title">Ask</h1>
         <p class="lede">
-          Checks a claim before a credit note is raised. The tool recommends and cites the rule;
-          Commercial Finance decides. Nothing is changed or sent.
+          Ask about a claim or about a stockist's sales. The model reads what you are asking for;
+          code checks everything against the data and the policy. It reads and checks only:
+          nothing is changed, ordered or sent.
         </p>
 
-        <form id="claim-form" novalidate>
-          <label for="q">Claim number, email ID, or paste a message</label>
+        <form id="ask-form" novalidate>
+          <label for="q">Claim number, email ID, stockist code, or your question</label>
           <textarea id="q" rows="3" autocomplete="off" spellcheck="false"
-            placeholder="CLM-2604-04038 · EML-017 · or paste the stockist's email"></textarea>
+            placeholder="CLM-2604-04038 · EML-017 · STK0007 · order summary for STK0007 PFL1301 · or paste the stockist's email"></textarea>
 
-          <div class="pair">
-            <div class="field">
-              <label for="stockist">Stockist code <span class="hint">if the message has none</span></label>
-              <input id="stockist" autocomplete="off" spellcheck="false" placeholder="STK0110" />
-            </div>
-            <div class="field">
-              <label for="received">Email received on <span class="hint">optional; not the claim date</span></label>
-              <input id="received" type="date" />
-            </div>
+          <div class="examples" id="examples" aria-label="Examples">
+            <span class="hint">Try:</span>
+            <button type="button" class="chip" data-q="CLM-2604-04038">CLM-2604-04038</button>
+            <button type="button" class="chip" data-q="EML-017">EML-017</button>
+            <button type="button" class="chip" data-q="STK0007">STK0007</button>
+            <button type="button" class="chip" data-q="order summary for STK0007 PFL1301">order summary for STK0007 PFL1301</button>
+            <button type="button" class="chip" data-q="sales report for STK0007 batch B2430142">sales report for STK0007 batch B2430142</button>
           </div>
 
+          <details class="more" id="more">
+            <summary>More options</summary>
+            <div class="pair">
+              <div class="field">
+                <label for="stockist">Stockist code <span class="hint">if the message has none</span></label>
+                <input id="stockist" autocomplete="off" spellcheck="false" placeholder="STK0110" />
+              </div>
+              <div class="field">
+                <label for="received">Email received on <span class="hint">claims only; not the claim date</span></label>
+                <input id="received" type="date" />
+              </div>
+            </div>
+          </details>
+
           <div class="actions">
-            <button type="submit" id="check-btn" class="btn btn-primary">Check claim</button>
+            <button type="submit" id="check-btn" class="btn btn-primary">Ask</button>
             <button type="button" id="pending-btn" class="btn btn-secondary">Check pending claims</button>
-          </div>
-        </form>
-      </section>
-
-      <section class="card" id="panel-sales" role="tabpanel" aria-labelledby="sales-title" hidden>
-        <h1 id="sales-title">Stockist sales</h1>
-        <p class="lede">
-          A stockist's orders, quarter-end scheme orders and returns, from the data and the policy
-          only. It reads and checks; it never places or changes an order.
-        </p>
-
-        <form id="sales-form" novalidate>
-          <div class="pair">
-            <div class="field">
-              <label for="sales-stockist">Stockist code <span class="hint">required</span></label>
-              <input id="sales-stockist" autocomplete="off" spellcheck="false" placeholder="STK0007" />
-            </div>
-            <div class="field">
-              <label for="sales-item">Batch or SKU <span class="hint">optional; none lists every SKU</span></label>
-              <input id="sales-item" autocomplete="off" spellcheck="false" placeholder="PFL1301 or B2430142" />
-            </div>
-          </div>
-          <div class="actions">
-            <button type="submit" id="sales-btn" class="btn btn-primary">Show sales</button>
           </div>
         </form>
       </section>

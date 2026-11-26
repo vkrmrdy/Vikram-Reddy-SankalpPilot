@@ -557,11 +557,12 @@ DATA_START = date(2024, 4, 1)  # the first invoice in primary_sales
 # Pilot settings (ours, not client policy; no page reference)
 # =========================================================================== #
 
-# Intake: a pasted message or email (subject + body) must be 15 to 5,000 characters after
-# trimming. The 30 sample emails are 55 to 395 characters with the subject line, so both
-# limits leave a wide margin. Shorter: "message too short to process". Longer: "message
-# too long; paste one email at a time".
-INPUT_MIN_CHARS = 15
+# Intake: whatever is typed or pasted must be 7 to 5,000 characters after trimming. Every
+# input goes to the model, so the minimum is the shortest ID a user types on its own
+# (STK0007, EML-017: 7 characters). The 30 sample emails are 55 to 395 characters with the
+# subject line. Shorter: "message too short to process". Longer: "message too long; paste
+# one email at a time".
+INPUT_MIN_CHARS = 7
 INPUT_MAX_CHARS = 5000
 
 # Audit log: one JSON line per claim_check run. Never under data/. On Vercel only /tmp

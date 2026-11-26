@@ -122,7 +122,7 @@ def _rec(intent: str, confidence: str, reason: str, **entities) -> dict:
 
 # Placeholder only (no API key): recorded classify_request outputs for the test messages,
 # written by hand from the message text and checked against the intake check set (I1-I24),
-# C10-C14 and the stockist_sales routing tests (S1-S4, R1). Matched by sha256 of the exact text the model receives (an email is
+# C10-C14, the stockist_sales routing tests (S1-S4, R1) and IDs typed alone (B1-B5). Matched by sha256 of the exact text the model receives (an email is
 # "Subject: ..." + blank line + body). tests/test_api.py fails if a text no longer matches.
 RECORDED_OUTPUTS: dict[str, dict] = {
     "EML-002": {"sha256": "d808e6a42a6160e95b810b13c2b4b92ee8a7c425caf8e5b420023b1068d61c4a",
@@ -209,6 +209,22 @@ RECORDED_OUTPUTS: dict[str, dict] = {
     "S4": {"sha256": "3d86cb62d19880606af559938dc31fd6462332b181a2009854aee92cb9a4326b",
               "output": _rec('STOCKIST_SALES', 'high', 'Asks for the sales report of a stockist for one batch.',
                              stockist_codes=['STK0007'], batch_nos=['B2430142'])},
+    # IDs typed on their own: the model reads these too (B1-B5)
+    "B1": {"sha256": "195d1064fe45c96a29cbda8a964392ca890569990f9324019da219883c0787b1",
+              "output": _rec('CLAIM', 'high', 'A claim number on its own: check that claim.',
+                             claim_nos=['CLM-2604-04038'])},
+    "B2": {"sha256": "ac5d24234c55ff73067bc4891160cabff11f509ed8c4891b66e94670aa155cf8",
+              "output": _rec('CLAIM', 'high', 'A claim number on its own: check that claim.',
+                             claim_nos=['clm-2604-01463'])},
+    "B3": {"sha256": "b55692b820716220c6e5965c9125ed6ebbe386f03d9bca965dda1c548b3d2a56",
+              "output": _rec('STOCKIST_SALES', 'high', "A stockist code on its own: that stockist's sales report.",
+                             stockist_codes=['STK0007'])},
+    "B4": {"sha256": "5a73e2fccff5b9e85c0ba92648476abc3a5600290d8e4c0541b6093a58275c2b",
+              "output": _rec('CLAIM', 'high', 'A claim number on its own: check that claim.',
+                             claim_nos=['clm-2604-01043'])},
+    "B5": {"sha256": "315b9d55f089fee10d32ddb5e072d2e242e6ed76089acee70a93f33e280a0780",
+              "output": _rec('CLAIM', 'high', 'A claim number on its own: check that claim.',
+                             claim_nos=['CLM-2606-01574'])},
     "R1": {"sha256": "19f19197c522137d652c4e607378e24dd29894f5021de1c267507f7aff201e33",
               "output": _rec('CLAIM', 'high', 'Asks to check one claim by its number.',
                              claim_nos=['CLM-2604-01043'])},

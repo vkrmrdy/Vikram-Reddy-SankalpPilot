@@ -1,7 +1,9 @@
-// Claims and Stockist sales tabs. Plain JS. Every value from the server is shown as text
-// (textContent), never as HTML: email text and remarks are untrusted data.
+// One screen for claims and stockist sales. Everything typed or clicked goes to the
+// server's model, which reads what is being asked; the result is drawn by its flow.
+// Plain JS. Every value from the server is shown as text (textContent), never as HTML: email
+// text and remarks are untrusted data.
 
-const form = document.querySelector("#claim-form");
+const form = document.querySelector("#ask-form");
 const qInput = document.querySelector("#q");
 const stockistInput = document.querySelector("#stockist");
 const receivedInput = document.querySelector("#received");
@@ -9,14 +11,8 @@ const checkBtn = document.querySelector("#check-btn");
 const pendingBtn = document.querySelector("#pending-btn");
 const stateBox = document.querySelector("#state");
 const resultBox = document.querySelector("#result");
-const salesForm = document.querySelector("#sales-form");
-const salesStockist = document.querySelector("#sales-stockist");
-const salesItem = document.querySelector("#sales-item");
-const salesBtn = document.querySelector("#sales-btn");
-const TABS = {
-  claims: [document.querySelector("#tab-claims"), document.querySelector("#panel-claims")],
-  sales: [document.querySelector("#tab-sales"), document.querySelector("#panel-sales")],
-};
+const examples = document.querySelector("#examples");
+const moreBox = document.querySelector("#more");
 
 const STATUS_LABEL = {
   PASS: "Pass",
@@ -30,8 +26,8 @@ const STATUS_LABEL = {
   REPORT: "Report",
 };
 const INTENT_LABEL = {
-  CLAIM: "a claim", ORDER_ELIGIBILITY: "an order question", STOCKIST_SALES: "a sales report",
-  OTHER: "something else",
+  CLAIM: "Claim", STOCKIST_SALES: "Stockist sales", ORDER_ELIGIBILITY: "Order question",
+  OTHER: "Something else",
 };
 
 function statusLabel(r) {
@@ -112,7 +108,7 @@ function section(title, ...children) {
 
 // --- states ----------------------------------------------------------------
 function setBusy(busy, message) {
-  for (const b of [checkBtn, pendingBtn, salesBtn]) b.disabled = busy;
+  for (const b of [checkBtn, pendingBtn, ...examples.querySelectorAll("button")]) b.disabled = busy;
   stateBox.replaceChildren();
   if (busy) {
     stateBox.append(el("div", { class: "state state-loading", role: "status" },
@@ -130,7 +126,10 @@ function markNeeded(missing) {
     input.closest(".field").classList.toggle("is-needed", missing.includes(key));
   }
   const first = missing.map((m) => map[m]).find(Boolean);
-  if (first) first.focus({ preventScroll: true });
+  if (first) {
+    moreBox.open = true;  // the field to fill is under "More options"
+    first.focus({ preventScroll: true });
+  }
 }
 
 // --- requests --------------------------------------------------------------
@@ -158,63 +157,40 @@ async function ask(body, busyMessage) {
   }
 }
 
-function showTab(name) {
-  for (const [key, [tab, panel]] of Object.entries(TABS)) {
-    const on = key === name;
-    tab.classList.toggle("is-active", on);
-    tab.setAttribute("aria-selected", on ? "true" : "false");
-    panel.hidden = !on;
-  }
-  stateBox.replaceChildren();
-  resultBox.replaceChildren();
-}
-for (const [key, [tab]] of Object.entries(TABS)) tab.addEventListener("click", () => showTab(key));
-
-// A claim number anywhere (also in a sales report) checks that claim on the Claims tab.
-function checkId(id) {
-  showTab("claims");
-  qInput.value = id;
+function submitQuestion(text) {
+  qInput.value = text;
   if (form.requestSubmit) form.requestSubmit();
   else form.dispatchEvent(new Event("submit", { cancelable: true }));
   window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
+// A claim number anywhere (also in a sales report) checks that claim.
+function checkId(id) {
+  submitQuestion(id);
 }
 
 form.addEventListener("submit", (event) => {
   event.preventDefault();
   const question = qInput.value.trim();
   if (!question) {
-    showError("Enter a claim number, an email ID, or paste the stockist's email.");
+    showError("Type a claim number, an email ID, a stockist code or your question, or paste an email.");
     qInput.focus();
     return;
   }
   const body = { question };
   if (stockistInput.value.trim()) body.stockist_code = stockistInput.value.trim().toUpperCase();
   if (receivedInput.value) body.received_date = receivedInput.value;
-  ask(body, "Checking the claim…");
+  ask(body, "Reading your request…");
 });
 
-salesForm.addEventListener("submit", (event) => {
-  event.preventDefault();
-  const stockist = salesStockist.value.trim().toUpperCase();
-  const item = salesItem.value.trim().toUpperCase();
-  if (!stockist) {
-    showError("Enter a stockist code, for example STK0007.");
-    salesStockist.focus();
-    return;
-  }
-  // An SKU code is PFL + 4 digits; anything else is sent as a batch number. The server checks both.
-  const input = { stockist_code: stockist };
-  if (item) input[/^PFL\d{4}$/.test(item) ? "sku_code" : "batch_no"] = item;
-  ask({ request_type: "stockist_sales", input }, "Building the sales report…");
+examples.addEventListener("click", (event) => {
+  const chip = event.target.closest("button[data-q]");
+  if (chip) submitQuestion(chip.dataset.q);
 });
 
-function showSales(stockist, item) {
-  showTab("sales");
-  salesStockist.value = stockist;
-  salesItem.value = item;
-  if (salesForm.requestSubmit) salesForm.requestSubmit();
-  else salesForm.dispatchEvent(new Event("submit", { cancelable: true }));
-  window.scrollTo({ top: 0, behavior: "smooth" });
+// From the SKU list of a sales report: ask for that SKU's report, as a question to the model.
+function showSales(stockist, sku) {
+  submitQuestion(`order summary for ${stockist} ${sku}`);
 }
 
 pendingBtn.addEventListener("click", () => {
@@ -223,8 +199,23 @@ pendingBtn.addEventListener("click", () => {
 });
 
 // --- render ----------------------------------------------------------------
+// What the request was understood as, and by whom: the model, or code reading an ID.
+function intentStrip(r) {
+  const i = r.intake || {};
+  if (!i.intent) return null;
+  const byCode = (i.how || "").startsWith("code");
+  return el("section", { class: `intent intent-${i.intent}`, role: "status" },
+    el("span", { class: "intent-label" }, "Understood as"),
+    el("span", { class: "intent-name" }, INTENT_LABEL[i.intent] || i.intent),
+    el("span", { class: "cite" }, byCode
+      ? "read by code from the ID; no model needed"
+      : `by the model, ${i.confidence || "unknown"} confidence${i.reason ? `: ${i.reason}` : ""}`));
+}
+
 function render(r) {
   resultBox.replaceChildren();
+  const strip = r.mode === "batch" ? null : intentStrip(r);
+  if (strip) resultBox.append(strip);
   if (r.flow === "stockist_sales") renderSales(r);
   else if (r.mode === "batch") renderBatch(r);
   else renderClaim(r);
@@ -244,12 +235,6 @@ function renderClaim(r) {
     ["Value", r.value_inr != null ? inr.format(r.value_inr) : null],
   ].filter(([, v]) => v);
   const intake = r.intake || {};
-  const understood = intake.intent
-    ? `Understood as ${INTENT_LABEL[intake.intent] || intake.intent}` +
-      (intake.confidence ? ` (${intake.confidence} confidence)` : "") +
-      (intake.reason ? `: ${intake.reason}` : ".") +
-      (intake.how && intake.how.startsWith("code") ? " Read by code; no model needed." : "")
-    : null;
   resultBox.append(el("section", { class: "card decision" },
     el("span", { class: `badge badge-${r.status}` }, statusLabel(r)),
     el("p", { class: "recommendation" }, withClaimLinks(r.recommendation || "")),
@@ -259,7 +244,6 @@ function renderClaim(r) {
     r.register ? el("div", { class: "register" }, withClaimLinks(r.register.text)) : null,
     r.deadline ? el("div", { class: "register" }, `Deadline: ${r.deadline.text} (${r.deadline.clause})`) : null,
     facts.length ? el("ul", { class: "facts" }, facts.map(([k, v]) => el("li", {}, `${k} `, el("b", {}, v)))) : null,
-    understood ? el("p", { class: "cite" }, understood) : null,
     intake.email_received_on ? el("p", { class: "cite" }, `Email received on ${intake.email_received_on}.`) : null,
   ));
 
@@ -433,7 +417,6 @@ function renderSales(r) {
     ["Batch", b ? `${b.batch_no} (mfg ${b.mfg_date}, expiry ${b.expiry_date})` : f.batch_no],
     ["Period", !stopped && f.start ? `${f.start} to ${f.end}` : null],
   ].filter(([, v]) => v);
-  const intake = r.intake || {};
   resultBox.append(el("section", { class: "card decision" },
     el("span", { class: `badge badge-${r.status}` }, STATUS_LABEL[r.status] || r.status),
     facts.length ? el("ul", { class: "facts" }, facts.map(([k, v]) => el("li", {}, `${k} `, el("b", {}, v)))) : null,
@@ -442,8 +425,6 @@ function renderSales(r) {
     el("p", { class: "decided-by" }, `For: ${r.decided_by}. Read and check only; no order is placed or changed.`),
     r.ask ? el("div", { class: "ask", role: "alert" }, r.ask) : null,
     (r.notes || []).map((x) => el("div", { class: "register" }, withClaimLinks(x))),
-    intake.intent ? el("p", { class: "cite" }, `Understood as ${INTENT_LABEL[intake.intent] || intake.intent}` +
-      (intake.reason ? `: ${intake.reason}` : ".")) : null,
   ));
   if (r.scheme_eligibility) resultBox.append(eligibilityNotice(r.scheme_eligibility));
   if (r.mode === "summary") renderSkuSummary(r);

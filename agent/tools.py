@@ -198,6 +198,42 @@ def stockist_batch_invoices(stockist_code: str, batch_no: str) -> list[dict]:
 
 
 @tool
+def stockist_invoice_rows(stockist_code: str, sku_code: str | None = None) -> list[dict]:
+    """Every invoice row of this stockist (primary_sales, one row per invoice line per batch),
+    optionally for one SKU: paid, free, the PTS billed, the net value and the scheme code."""
+    df = data.dispatches(stockist=stockist_code, sku=sku_code)
+    if df is None or df.empty:
+        return []
+    return [{"invoice_no": r["invoice_no"], "invoice_date": _day(r["invoice_date"]),
+             "stockist_code": r["stockist_code"], "sku_code": r["sku_code"],
+             "paid": _int(r["invoiced_qty"]) or 0, "free": _int(r["free_qty"]) or 0,
+             "pts_inr": float(r["pts_inr"]) if pd.notna(r["pts_inr"]) else None,
+             "net_value_inr": float(r["net_value_inr"]) if pd.notna(r["net_value_inr"]) else None,
+             "scheme_code": _text(r["scheme_code"]), "evidence": [r["source_row"]]}
+            for _, r in df.iterrows()]
+
+
+@lru_cache(maxsize=1)
+def _quarters() -> dict:
+    s = data.get_store().sales
+    d = s["invoice_date"]
+    fy = (d.dt.year + (d.dt.month >= 4)).astype(int) % 100       # Indian FY: Apr-Mar
+    q = ((d.dt.month - 4) % 12) // 3 + 1                          # Apr-Jun = Q1
+    key = "FY" + fy.map("{:02d}".format) + "Q" + q.astype(str)
+    free_value = s["free_qty"].fillna(0) * s["pts_inr"]
+    g = pd.DataFrame({"key": key, "sales": s["net_value_inr"], "free": free_value}).groupby("key")
+    return {k: {"sales_inr": round(float(v["sales"].sum()), 2),
+                "free_inr": round(float(v["free"].sum()), 2)} for k, v in g}
+
+
+@tool
+def portfolio_scheme_quarters() -> dict:
+    """Per quarter (e.g. "FY27Q2"), for the whole portfolio in primary_sales: the primary sales
+    value (net value at PTS) and the free goods value at PTS (§4.4 cap base)."""
+    return _quarters()
+
+
+@tool
 def stockist_claims(stockist_code: str, sku_code: str | None = None,
                     batch_no: str | None = None) -> list[dict]:
     """Every register claim by this stockist (expiry_claims, values at PTS), optionally for one

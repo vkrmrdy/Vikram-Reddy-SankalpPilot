@@ -640,3 +640,244 @@ def test_ask_question_about_sales_goes_through_intake():
     d = client.post("/api/ask", json={"question": "order summary for STK0007 PFL1301"}).json()
     assert d["flow"] == "stockist_sales" and d["intake"]["intent"] == "STOCKIST_SALES"
     assert d["fields"]["sku_code"] == "PFL1301"
+
+
+# =========================================================================== #
+# Scheme eligibility (CO-POL-014 §4.2, §4.5, Annexure B)
+# =========================================================================== #
+
+from agent.rules import (  # noqa: E402
+    CANNOT_CHECK, ELIGIBLE, ELIGIBLE_WITH_MIN_ORDER, NOT_ELIGIBLE, current_circular, min_packs,
+    scheme_eligibility,
+)
+
+AS_OF = date(2026, 9, 30)
+JUN_AUG = [line(date(2026, 6, 10), 100), line(date(2026, 7, 10), 100), line(date(2026, 8, 10), 100)]
+
+
+def test_min_packs_rounds_up():
+    assert min_packs(714.5) == 715 and min_packs(1037.0) == 1037 and min_packs(0) == 0
+
+
+@pytest.mark.parametrize("sku, as_of, code", [
+    ("PFL1301", AS_OF, "QS-FY27Q2-A"),
+    ("PFL1301", date(2026, 9, 21), "QS-FY27Q1-A"),   # the Sep window opens on the 22nd
+    ("PFL1104", AS_OF, "QS-FY27Q2-B"),               # a Tier B SKU
+    ("PFL1104", date(2024, 10, 1), None),             # Tier B circulars start in Dec 2024
+    ("PFL1006", AS_OF, None),                        # on no circular
+])
+def test_current_circular(sku, as_of, code):
+    s = current_circular(sku, as_of)
+    assert (s.code if s else None) == code
+
+
+@pytest.mark.parametrize("ordered, day, verdict", [
+    (149, 25, NOT_ELIGIBLE),   # just below the minimum of 150
+    (150, 25, ELIGIBLE),       # at the minimum
+    (151, 25, ELIGIBLE),
+    (200, 21, NOT_ELIGIBLE),   # a day before the window
+])
+def test_order_eligibility(ordered, day, verdict):
+    order = line(date(2026, 9, day), ordered - 20, 20, ordered=ordered, code="QS-FY27Q2-A")
+    row = scheme_order("QS-FY27Q2-A", [order], FLAT, 10.0)
+    e = row["eligibility"]
+    assert e["verdict"] == verdict
+    if verdict == ELIGIBLE:
+        assert e["reason"].startswith("Eligible on the data") and "the RSM confirms it" in e["reason"]
+        assert e["free_on_ineligible"] is None
+    else:
+        assert e["free_on_ineligible"] == ("20 free packs (INR 200.00 at PTS) were given on an "
+                                           "order that did not qualify.")
+
+
+def test_order_eligibility_cannot_be_checked_before_the_data():
+    order = line(date(2024, 6, 29), 389, 39, ordered=428, code="QS-FY25Q1-A")
+    e = scheme_order("QS-FY25Q1-A", [order], {}, 1.0)["eligibility"]
+    assert e["verdict"] == CANNOT_CHECK and "Mar 2024 missing" in e["reason"]
+
+
+def test_no_order_yet_is_eligible_with_a_minimum_order():
+    e = scheme_eligibility("PFL1301", JUN_AUG, AS_OF, 10.0)
+    assert e["verdict"] == ELIGIBLE_WITH_MIN_ORDER and e["min_order"] == 150.0 and e["min_packs"] == 150
+    assert e["window_open"] and e["order"] is None
+    assert "an order of at least 150 packs dated by 2026-09-30 qualifies" in e["text"]
+    assert "the RSM confirms it with the stockist" in e["text"]
+
+
+def test_window_closed_and_no_order_is_not_eligible():
+    e = scheme_eligibility("PFL1301", JUN_AUG, date(2026, 10, 5), 10.0)
+    assert e["verdict"] == NOT_ELIGIBLE and not e["window_open"]
+    assert "the next circular is not in Annexure B yet, so no scheme is open" in e["text"]
+
+
+def test_minimum_order_cannot_be_worked_out_before_the_data():
+    e = scheme_eligibility("PFL1301", [], date(2024, 6, 25), 10.0)
+    assert e["scheme_code"] == "QS-FY25Q1-A" and e["verdict"] == CANNOT_CHECK
+    assert "purchase history starts Apr 2024 (Mar 2024 missing)" in e["text"]
+
+
+def test_sku_on_no_circular_is_not_eligible():
+    e = scheme_eligibility("PFL1006", JUN_AUG, AS_OF, 10.0)
+    assert e["verdict"] == NOT_ELIGIBLE and e["scheme_code"] is None
+    assert "PFL1006 is not on any quarter-end scheme circular (Annexure B)" in e["text"]
+
+
+def test_stk0007_pfl1301_current_scheme_not_eligible():  # T14
+    lines = tools.stockist_order_lines.invoke({"stockist_code": "STK0007", "sku_code": "PFL1301"})
+    e = scheme_eligibility("PFL1301", lines, AS_OF, 157.6)
+    assert e["verdict"] == NOT_ELIGIBLE and e["min_order"] == 1037.0 and e["min_packs"] == 1037
+    assert e["order"]["ordered"] == 887 and e["order"]["dates"] == ["2026-09-27"]
+    assert e["order"]["free_on_ineligible"] == ("148 free packs (INR 23,324.80 at PTS) were given "
+                                                "on an order that did not qualify.")
+
+
+def test_stk0007_pfl1001_current_scheme_eligible():  # T15
+    lines = tools.stockist_order_lines.invoke({"stockist_code": "STK0007", "sku_code": "PFL1001"})
+    e = scheme_eligibility("PFL1001", lines, AS_OF, None)
+    assert e["verdict"] == ELIGIBLE and e["min_order"] == 1434.5 and e["order"]["ordered"] == 1519
+
+
+def test_report_shows_the_eligibility_notice_and_a_verdict_per_order():
+    r = run_stockist_sales({"stockist_code": "STK0007", "sku_code": "PFL1301"})
+    assert r["scheme_eligibility"]["verdict"] == "NOT_ELIGIBLE"
+    assert "Current scheme (QS-FY27Q2-A): not eligible." in r["recommendation"]
+    verdicts = [s["eligibility"]["verdict"] for s in r["scheme_orders"]]
+    assert (verdicts.count("ELIGIBLE"), verdicts.count("NOT_ELIGIBLE"), verdicts.count("CANNOT_CHECK")) == (3, 6, 1)
+
+
+def test_sku_list_shows_eligibility_per_sku():  # T17
+    r = run_stockist_sales({"stockist_code": "STK0007"})
+    rows = {x["sku_code"]: x["scheme"] for x in r["summary"]}
+    assert rows["PFL1001"]["verdict"] == "ELIGIBLE" and rows["PFL1301"]["verdict"] == "NOT_ELIGIBLE"
+    assert rows["PFL1006"]["scheme_code"] is None
+    assert r["scheme_eligibility"]["text"] == ("Scheme eligibility as at 2026-09-30, by SKU: "
+                                               "eligible on the data 4, not eligible 14.")
+
+
+def test_stopped_request_has_no_eligibility_notice():
+    assert run_stockist_sales({"stockist_code": "STK9999"})["scheme_eligibility"] is None
+
+
+# =========================================================================== #
+# Every scheme rule of the policy, for a stockist (§2.4, §4.1-§4.6, Annexure B, §8.3)
+# =========================================================================== #
+
+from agent.rules import check_scheme_rules, fy_quarter, scheme_rules_summary  # noqa: E402
+
+RULE_NAMES = ["circular", "free_with_scheme", "zero_value", "price", "window", "sku_list", "moq",
+              "terms", "stockist_only", "stock_norm", "cap"]
+
+
+def inv_row(paid, free, code=None, pts=10.0, net=None, stockist="STK0007", sku="PFL1301", inv="INV/1"):
+    return {"invoice_no": inv, "invoice_date": date(2026, 9, 25), "stockist_code": stockist,
+            "sku_code": sku, "paid": paid, "free": free, "pts_inr": pts,
+            "net_value_inr": paid * pts if net is None else net, "scheme_code": code, "evidence": []}
+
+
+def run_rules(lines=None, rows=None, schemes=None, quarters=None):
+    lines = lines if lines is not None else [line(date(2026, 9, 25), 150, 30, code="QS-FY27Q2-A")]
+    rows = rows if rows is not None else [inv_row(150, 30, "QS-FY27Q2-A")]
+    schemes = schemes if schemes is not None else [scheme_order("QS-FY27Q2-A", lines, FLAT, 10.0)]
+    quarters = quarters if quarters is not None else {"FY27Q2": {"sales_inr": 100.0, "free_inr": 2.0}}
+    return {c["name"]: c for c in check_scheme_rules("STK0007", lines, rows, {"PFL1301": 10.0},
+                                                     schemes, quarters)}
+
+
+def test_fy_quarter():
+    assert fy_quarter(date(2026, 9, 27)) == "FY27Q2" and fy_quarter(date(2026, 4, 1)) == "FY27Q1"
+    assert fy_quarter(date(2025, 3, 31)) == "FY25Q4" and fy_quarter(date(2024, 12, 25)) == "FY25Q3"
+
+
+def test_every_rule_is_checked_and_a_clean_order_meets_them():
+    r = run_rules()
+    assert list(r) == RULE_NAMES
+    assert all(r[n]["outcome"] == "PASS" for n in RULE_NAMES if n != "stock_norm")
+    assert r["stock_norm"]["outcome"] == "UNKNOWN"   # §4.5 is never checkable
+    for c in r.values():
+        assert c["clause"] and c["page"] and c["doc"] == "CO-POL-014 v4.2"
+
+
+def test_scheme_code_not_in_annexure_b_breaks_the_circular_rule():
+    lines = [line(date(2026, 9, 25), 150, 30, code="QS-FY99Q1-A")]
+    r = run_rules(lines=lines, schemes=[])
+    assert r["circular"]["outcome"] == "FAIL" and r["circular"]["items"] == ["QS-FY99Q1-A"]
+    assert r["circular"]["clause"] == "§4.1"
+
+
+def test_free_packs_without_a_scheme_code():
+    r = run_rules(rows=[inv_row(100, 5)])
+    assert r["free_with_scheme"]["outcome"] == "FAIL" and r["free_with_scheme"]["clause"] == "§4.6"
+    assert r["free_with_scheme"]["items"] == ["INV/1 PFL1301: 5 free"]
+
+
+def test_free_packs_charged_breaks_the_zero_value_rule():
+    r = run_rules(rows=[inv_row(100, 10, "QS-FY27Q2-A", net=1100.0)])  # 110 packs charged
+    assert r["zero_value"]["outcome"] == "FAIL"
+
+
+def test_price_below_master_pts_is_a_net_rate_deal():
+    r = run_rules(rows=[inv_row(100, 0, pts=9.5)])
+    assert r["price"]["outcome"] == "FAIL" and r["price"]["clause"] == "§2.4"
+    assert "PTS 9.50 vs 10.00" in r["price"]["items"][0]
+
+
+def test_scheme_line_outside_the_window_and_off_the_list():
+    lines = [line(date(2026, 9, 21), 150, 30, code="QS-FY27Q2-A"),
+             line(date(2026, 9, 25), 150, 30, code="QS-FY27Q2-B")]  # PFL1301 is Tier A
+    r = run_rules(lines=lines, schemes=[])
+    assert r["window"]["outcome"] == "FAIL" and "(2026-09-21, QS-FY27Q2-A" in r["window"]["items"][0]
+    assert r["sku_list"]["outcome"] == "FAIL" and "QS-FY27Q2-B" in r["sku_list"]["items"][0]
+
+
+def test_minimum_order_and_terms_broken():
+    lines = [line(date(2026, 9, 25), 100, 40, ordered=140, code="QS-FY27Q2-A")]  # < 150; 40 > 20
+    r = run_rules(lines=lines, schemes=[scheme_order("QS-FY27Q2-A", lines, FLAT, 10.0)])
+    assert r["moq"]["outcome"] == "FAIL" and r["moq"]["free_on_orders_below"] == 40
+    assert r["moq"]["items"] == ["PFL1301 QS-FY27Q2-A 2026-09-25: ordered 140 < 150.0"]
+    assert r["terms"]["outcome"] == "FAIL" and r["terms"]["excess_packs"] == 20
+
+
+def test_free_packs_to_another_stockist_break_8_3():
+    r = run_rules(rows=[inv_row(150, 30, "QS-FY27Q2-A"), inv_row(10, 2, "QS-FY27Q2-A", stockist="STK0099")])
+    assert r["stockist_only"]["outcome"] == "FAIL" and r["stockist_only"]["items"] == ["STK0099"]
+    assert r["stockist_only"]["clause"] == "§8.3" and r["stockist_only"]["page"] == 4
+
+
+@pytest.mark.parametrize("free, outcome", [(3.0, "PASS"), (3.01, "UNKNOWN")])
+def test_cap_at_and_just_above_3_percent(free, outcome):
+    r = run_rules(quarters={"FY27Q2": {"sales_inr": 100.0, "free_inr": free}})
+    assert r["cap"]["outcome"] == outcome and r["cap"]["clause"] == "§4.4"
+    if outcome == "UNKNOWN":
+        assert "CFO's approval, which is not in the data" in r["cap"]["reason"]
+
+
+def test_no_scheme_orders():
+    r = run_rules(lines=[line(date(2026, 9, 25), 100)], rows=[inv_row(100, 0)], schemes=[])
+    assert r["circular"]["reason"] == "No scheme orders in the data."
+    assert r["moq"]["outcome"] == "PASS" and r["cap"]["outcome"] == "PASS"
+
+
+def test_rules_summary_text():
+    assert scheme_rules_summary(list(run_rules().values())) == (
+        "Scheme rules (11, CO-POL-014): 10 met; 1 cannot be checked (stock norm (2.5 months)).")
+
+
+def test_portfolio_quarters():
+    q = tools.portfolio_scheme_quarters.invoke({})
+    assert round(100 * q["FY25Q3"]["free_inr"] / q["FY25Q3"]["sales_inr"], 2) == 4.95
+    assert round(100 * q["FY27Q2"]["free_inr"] / q["FY27Q2"]["sales_inr"], 2) == 2.82
+
+
+def test_stockist_search_checks_every_scheme_rule():  # T18
+    r = run_stockist_sales({"stockist_code": "STK0007"})
+    e = r["scheme_eligibility"]
+    assert e["label"] == "Eligible on 4 of 9 scheme SKUs" and e["verdict"] == "ELIGIBLE"
+    rules_ = {c["name"]: c for c in e["rules"]}
+    assert list(rules_) == RULE_NAMES
+    assert [n for n in RULE_NAMES if rules_[n]["outcome"] == "FAIL"] == ["moq", "terms"]
+    assert rules_["moq"]["reason"].startswith("Below the minimum order on 52 of 82 scheme orders, "
+                                              "with 5,172 free packs (INR 3,88,908.50 at PTS)")
+    assert rules_["terms"]["excess_packs"] == 57 and len(rules_["cap"]["items"]) == 7
+    assert e["rules_summary"] in r["recommendation"]
+    clauses = {x["clause"] for x in r["evidence"] if "clause" in x}
+    assert {"§2.4", "§4.1", "§4.4", "§4.5", "§4.6", "§8.3", "Annexure B"} <= clauses

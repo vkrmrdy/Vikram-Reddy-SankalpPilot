@@ -95,6 +95,18 @@ CREDIT_BLOCK_RELEASE_MAX = Policy(0.20, "fraction of credit limit", "§3.2", 2,
 # 4. Trade schemes
 # --------------------------------------------------------------------------- #
 
+SCHEME_DEFINITION = Policy(
+    "quantity-linked FOC on an MOQ, by circular", "rule", "§4.1", 2,
+    "Trade schemes are quantity-linked bonus offers (FOC on an MOQ), issued by Sales Ops circular "
+    "with a scheme code, validity, SKU list and terms. Value schemes, net-rate schemes and "
+    "turnover discounts are not permitted. Register at Annexure B.",
+)
+SCHEME_APPROVAL = Policy(
+    "NSM; also the CFO above the §4.4 cap", "rule", "§4.3", 2,
+    "Schemes are proposed by Sales, checked by Commercial Finance for the cost accrual, and "
+    "approved by the National Sales Manager. Schemes above the cap in Section 4.4 also need the "
+    "CFO's approval.",
+)
 SCHEME_MOQ_MULTIPLE = Policy(
     1.5, "x average monthly purchase", "§4.2 / Annexure B", 2,
     "Free packs on orders of at least 1.5 times the stockist's average monthly purchase "

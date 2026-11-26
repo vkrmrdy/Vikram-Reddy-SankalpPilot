@@ -75,7 +75,7 @@ body {
   color: var(--muted);
   padding: 14px 10px;
   border-bottom: 3px solid transparent;
-  cursor: default;
+  cursor: pointer;
 }
 .tab.is-active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
 
@@ -173,6 +173,7 @@ textarea:focus, input:focus { outline: 2px solid var(--accent); outline-offset: 
 .badge-NOT_ELIGIBLE { color: var(--fail); background: var(--fail-bg); }
 .badge-ALREADY_SUBMITTED { color: var(--accent); background: var(--surface-2); border: 1px solid var(--accent); }
 .badge-ELIGIBLE_IF_RECEIVED_BY { color: var(--pass); background: var(--pass-bg); border: 1px dashed var(--pass); }
+.badge-REPORT { color: var(--accent); background: var(--surface-2); border: 1px solid var(--border); }
 .register {
   background: var(--surface-2);
   border: 1px solid var(--border);
@@ -275,3 +276,23 @@ td { overflow-wrap: anywhere; }
 .filters .btn[aria-pressed="true"] { background: var(--accent); color: var(--accent-text); }
 .mini-badge { font-size: 0.75rem; font-weight: 700; padding: 2px 8px; border-radius: 999px; white-space: nowrap; }
 .scroll { max-height: 520px; overflow: auto; }
+
+/* --- stockist sales ------------------------------------------------------- */
+h3 { font-size: 0.95rem; margin: 14px 0 6px; }
+.scheme { border-top: 1px solid var(--border); padding: 12px 0; display: grid; gap: 8px; }
+.scheme:first-of-type { border-top: 0; padding-top: 0; }
+.scheme-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px; }
+.scheme-text { margin: 0; font-weight: 600; overflow-wrap: anywhere; }
+.months { margin: 2px 0; font-size: 0.88rem; overflow-wrap: anywhere; }
+tr.total td { font-weight: 700; border-top: 2px solid var(--border); }
+.register p { margin: 4px 0 0; }
+.headline { margin: 0; overflow-wrap: anywhere; }
+td.code { white-space: nowrap; overflow-wrap: normal; }  /* SKU, claim and batch codes never break */
+
+/* phones: a compact table row is a small grid; its first cell (month, SKU, claim) spans the top */
+@media (max-width: 600px) {
+  .stack.compact tr { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 6px 12px; }
+  .stack.compact td:first-child, .stack.compact td.wide { grid-column: 1 / -1; }
+  .stack.compact td:first-child { font-weight: 700; }
+  .stack.compact td.num { white-space: normal; }  /* let long labels such as "Packs returned" wrap */
+}

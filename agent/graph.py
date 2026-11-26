@@ -1,4 +1,4 @@
-"""Intake and claim eligibility for Commercial Finance: a LangGraph StateGraph.
+"""Intake, claim eligibility and stockist sales: a LangGraph StateGraph.
 
 This one file holds the state, the nodes (one function per node) and the edges.
 
@@ -7,6 +7,8 @@ check_input -> classify_request -> [route by intent] -> identify_claim
             -> gather_context -> [window | invoice | quantity | earlier]
             -> (no_invoice_rule, only when the invoice reference is missing) -> decide
             -> draft_reply -> build_response -> write_audit
+classify_request -> [STOCKIST_SALES] -> stockist_sales: runs the stockist_sales subgraph
+            (its own SalesState; see the "Stockist sales" section) and ends.
 
 Every input is first checked, then classified, then routed; a claim's eligibility is checked
 only after the claim is identified. expiry_claims.csv (the register) is the record of
@@ -35,7 +37,8 @@ from langgraph.graph import END, START, StateGraph
 
 import config
 from agent import llm, rules, tools
-from agent.data import DATA_DIR, PATTERNS, normalise_invoice, normalise_stockist, parse_date
+from agent.data import (DATA_DIR, PATTERNS, normalise_batch, normalise_invoice, normalise_sku,
+                        normalise_stockist, parse_date)
 from agent.rules import (ALREADY_SUBMITTED, ELIGIBLE_IF_RECEIVED_BY, FAIL, NEEDS_PERSON,
                          NOT_ELIGIBLE, PASS, UNKNOWN)
 
@@ -49,6 +52,7 @@ FOUR = ("window", "invoice", "quantity", "earlier")
 INTENT_ROUTES = {
     "CLAIM": "identify_claim",
     "ORDER_ELIGIBILITY": "not_supported",
+    "STOCKIST_SALES": "stockist_sales",
     "OTHER": "not_supported",
 }
 
@@ -83,7 +87,7 @@ class ClaimState(TypedDict, total=False):
     fields: dict             # stockist_code, batch_no, qty, unit, invoice_ref, claim_type,
                              # claim_date, claim_no, source: "register" | "message"
     context: dict            # stockist, batch, sku, expiry, invoice_row, packs_invoiced,
-                             # earlier_claims, original_claim, ...
+                             # earlier_claims, ...
     checks: Annotated[list, operator.add]     # one CheckResult per check node
     reasons: Annotated[list, operator.add]    # why the flow stopped early
     reason_codes: Annotated[list, operator.add]  # machine-readable reasons
@@ -152,7 +156,10 @@ REGISTER_KEYS = ("claim_no", "claim_date", "stockist_code", "batch_no", "qty_cla
 CLAIM_ID = re.compile(PATTERNS["claim"].pattern)
 EMAIL_ID = re.compile(r"EML-\d{3}")
 BATCH_IN_TEXT = re.compile(r"\b" + PATTERNS["batch"].pattern + r"\b")
+SKU_IN_TEXT = re.compile(r"\b" + PATTERNS["sku"].pattern + r"\b")
 RESEND = re.compile(r"\b(resend\w*|re-send\w*|sending again|again)\b", re.IGNORECASE)
+# §8.3: a claim for someone other than the stockist (code backs up the model's flag)
+OTHER_PARTY = re.compile(r"\bsub[- ]?stockists?\b|\bon behalf of\b", re.IGNORECASE)
 
 
 # --------------------------------------------------------------------------- #
@@ -246,6 +253,9 @@ def classify_request(state: ClaimState) -> dict:
                            if PATTERNS["stockist"].fullmatch(s)],
         "invoice_refs": _keep(c.get("invoice_refs"), text, _norm_invoice),
         "batch_nos": _keep(c.get("batch_nos"), text),
+        "sku_codes": [s for s in _keep(c.get("sku_codes"), text, normalise_sku)
+                      if PATTERNS["sku"].fullmatch(s)],
+        "product_texts": [p for p in c.get("product_texts") or [] if p and _in_text(p, text)],
         "quantities": [q for q in dict.fromkeys(c.get("quantities") or [])
                        if isinstance(q, int) and re.search(rf"(?<!\d){q}(?!\d)",
                                                            text.replace(",", ""))],
@@ -257,6 +267,14 @@ def classify_request(state: ClaimState) -> dict:
     for b in dict.fromkeys(BATCH_IN_TEXT.findall(upper)):
         if b not in entities["batch_nos"]:
             entities["batch_nos"].append(b)
+    for s in dict.fromkeys(SKU_IN_TEXT.findall(upper)):
+        if s not in entities["sku_codes"]:
+            entities["sku_codes"].append(s)
+    # another party named by the model is kept only if it is written in the message
+    party = c.get("other_party_text")
+    found = OTHER_PARTY.search(text)
+    entities["other_party"] = (party if party and _in_text(party, text)
+                               else found.group(0) if found else None)
     intake = {"how": "model", "intent": c["intent"], "confidence": c["confidence"],
               "reason": c["reason"]}
     out = {"intake": intake, "entities": entities, "extracted": c, "model_calls": calls,
@@ -312,6 +330,16 @@ def identify_claim(state: ClaimState) -> dict:
     claim_nos = e.get("claim_nos", [])
     quantities = e.get("quantities", [])
     qty = quantities[0] if len(quantities) == 1 else None
+
+    # §8.3: no credit note to anyone other than the stockist the goods were invoiced to
+    if e.get("other_party"):
+        p = config.NO_CREDIT_TO_OTHER_PARTY
+        note = (f"The message asks for the credit for another party ({e['other_party']}); "
+                f"{p.cite()}: {p.text}")
+        return {"notes": [note], **_stop(
+            NEEDS_PERSON, f"The claim is for another party ({e['other_party']}), not the "
+                          f"stockist the goods were invoiced to; a person decides ({p.cite()}).",
+            "other_party")}
 
     # a) a claim number alone is enough (status questions)
     if len(claim_nos) > 1:
@@ -393,8 +421,7 @@ def identify_claim(state: ClaimState) -> dict:
                              f"{b['sku_code']})? This is a hint only; nothing is guessed.")
         why = (f"Batch {batch!r} is not a valid batch number."
                if not PATTERNS["batch"].fullmatch(batch) else
-               f"Batch {batch} is not in batch_master: the batch predates the data or is "
-               "mistyped. Escalate, do not reject.")
+               f"Batch {batch} is not in the batch master; it cannot be checked.")
         return {"notes": notes, "hints": hints, **_stop(NEEDS_PERSON, why, "batch_not_found")}
     if qty is None:
         why = ("Quantity missing; nothing is guessed." if not quantities else
@@ -461,12 +488,11 @@ def existing_claim(state: ClaimState) -> dict:
     stockist_row = tools.stockist.invoke({"stockist_code": row["stockist_code"]})
     batch_row = tools.batch.invoke({"batch_no": row["batch_no"]})
     if batch_row is None:
-        reason = (f"Batch {row['batch_no']} is not in batch_master: the batch predates the data. "
-                  "Escalate, do not reject; never take the expiry from the claim.")
+        reason = f"Batch {row['batch_no']} is not in the batch master; it cannot be checked."
         if row.get("original_invoice_ref") and tools.invoice.invoke(
                 {"invoice_ref": row["original_invoice_ref"]}) is None:
             reason += f" Invoice {row['original_invoice_ref']} is not in primary_sales either."
-        return {**out, **_stop(NEEDS_PERSON, reason, "batch_predates_data")}
+        return {**out, **_stop(NEEDS_PERSON, reason, "batch_not_in_master")}
     sku = tools.sku.invoke({"sku_code": batch_row["sku_code"]}) or {}
     out["context"] = {"stockist": stockist_row, "batch": batch_row, "sku": sku,
                       "expiry": batch_row["expiry_date"], "pack": sku.get("pack")}
@@ -531,8 +557,6 @@ def gather_context(state: ClaimState) -> dict:
                                                    "batch_no": f["batch_no"]})
     earlier = [c for c in tools.claims_on.invoke({"stockist_code": f["stockist_code"],
                                                   "batch_no": f["batch_no"]}) if _before(c, f)]
-    not_rejected = [c for c in earlier if c["status"] != "Rejected"]
-    original = next((c for c in earlier if c["qty_claimed"] == f["qty"]), None)
     reg = state.get("register_row")
     pts = (ctx.get("sku") or {}).get("pts_inr")
     value = reg["claim_value_inr"] if reg else (round(f["qty"] * pts, 2) if pts else None)
@@ -542,9 +566,6 @@ def gather_context(state: ClaimState) -> dict:
         "packs_invoiced": packs,
         "packs_evidence": packs_ev,
         "earlier_claims": earlier,
-        "qty_earlier_not_rejected": sum(c["qty_claimed"] or 0 for c in not_rejected),
-        "original_claim": original,
-        "ref_date": original["claim_date"] if original else f.get("claim_date"),
         "value_inr": value,
     })
     ev = ([tools.evidence_row(r, {"invoice_no": inv["invoice_no"],
@@ -567,7 +588,7 @@ def window(state: ClaimState) -> dict:
     if f["source"] != "register":  # not yet logged: no claim date, show the deadline
         return {"checks": [rules.check_window_not_logged(f.get("claim_type"), c["expiry"],
                                                          c["invoice_date"])]}
-    return {"checks": [rules.check_window(f.get("claim_type"), c["ref_date"], c["expiry"],
+    return {"checks": [rules.check_window(f.get("claim_type"), f.get("claim_date"), c["expiry"],
                                           c["invoice_date"])]}
 
 
@@ -580,7 +601,7 @@ def invoice(state: ClaimState) -> dict:
 def quantity(state: ClaimState) -> dict:
     f, c = state["fields"], state["context"]
     return {"checks": [rules.check_quantity(
-        f["qty"], c["qty_earlier_not_rejected"], c["packs_invoiced"],
+        f["qty"], c["packs_invoiced"],
         [e["source"] + ":" + e["row"] for e in c["packs_evidence"]])]}
 
 
@@ -594,9 +615,7 @@ def earlier(state: ClaimState) -> dict:
 # --------------------------------------------------------------------------- #
 
 def no_invoice_rule(state: ClaimState) -> dict:
-    f, c = state["fields"], state["context"]
-    total = c["qty_earlier_not_rejected"] + f["qty"]
-    return {"checks": [rules.no_invoice_rule(c["packs_invoiced"], total)]}
+    return {"checks": [rules.no_invoice_rule(state["context"]["packs_invoiced"])]}
 
 
 def _cite(c) -> str:
@@ -628,18 +647,19 @@ def _credit_note(state: ClaimState) -> tuple[dict | None, list[str]]:
     return {**_jsonable(age), "evidence": row.get("evidence", []), "source": source}, notes
 
 
-def _code(c, original: dict | None) -> str:
+def _code(c) -> str:
     """Machine-readable reason for one failing check (batch summary, check set)."""
     if c.name == "earlier":
-        return "exact_repeat" if original else "earlier_claim"
+        return "earlier_claim"
     if c.name == "invoice" and c.outcome == UNKNOWN:
         return "no_invoice_ref"
     return f"{c.name}_{c.outcome.lower()}"  # window_fail, window_unknown, invoice_fail, ...
 
 
 def _checks_decision(state: ClaimState, names: tuple[str, ...]) -> dict:
-    """PASS if every named check passes; else NEEDS_PERSON with the rule, clause and
-    "Recommend reject" where it applies."""
+    """PASS if every named check passes; else NEEDS_PERSON with the rule and clause.
+    "Recommend reject" only where the policy itself rejects: outside the window (§5.2) or
+    above the packs invoiced (§5.5)."""
     by = {c.name: c for c in state["checks"]}
     assert all(n in by for n in FOUR), "decide must see all four checks"
     failing = [by[n] for n in names if by[n].outcome != PASS]
@@ -650,7 +670,6 @@ def _checks_decision(state: ClaimState, names: tuple[str, ...]) -> dict:
     if "no_invoice_rule" in by:
         reasons.append(f"no-invoice rule: {by['no_invoice_rule'].reason} "
                        f"({_cite(by['no_invoice_rule'])})")
-    original = state["context"].get("original_claim")
     reject = []
     for c in failing:
         if c.outcome != FAIL:
@@ -659,8 +678,6 @@ def _checks_decision(state: ClaimState, names: tuple[str, ...]) -> dict:
             reject.append(f"outside the claim window, {_cite(c)}")
         elif c.name == "quantity":
             reject.append(f"above the quantity invoiced, {_cite(c)}")
-        elif c.name == "earlier" and original:
-            reject.append(f"exact repeat of {original['claim_no']}, {_cite(c)}")
     if reject:
         rec = "Recommend reject: " + "; ".join(reject) + "."
     else:
@@ -668,7 +685,7 @@ def _checks_decision(state: ClaimState, names: tuple[str, ...]) -> dict:
                 for c in failing]
         rec = "Hold for a person: " + " ".join(f"{c.reason} ({_cite(c)})" for c in held)
     return {"status": NEEDS_PERSON, "recommendation": rec, "reasons": reasons,
-            "reason_codes": [_code(c, original) for c in failing]}
+            "reason_codes": [_code(c) for c in failing]}
 
 
 PREFIX = {NOT_FOUND: "Not found", REJECTED: "Rejected", NOT_SUPPORTED: "Not supported"}
@@ -827,7 +844,15 @@ def write_audit(state: ClaimState) -> dict:
         "notes": resp["notes"],
         "usage": resp["usage"],
     }
-    notes = []
+    notes = _append_audit(record)
+    return {"audit_id": audit_id,
+            "response": {**resp, "notes": resp["notes"] + notes, "audit_id": audit_id,
+                         "audit": json.loads(json.dumps(record, default=str))}}
+
+
+def _append_audit(record: dict) -> list[str]:
+    """Append one JSON line to config.AUDIT_LOG_PATH (never under data/). Returns a note if
+    the line could not be written; the record is in the response either way."""
     path = Path(config.AUDIT_LOG_PATH).resolve()
     try:
         if path.is_relative_to(DATA_DIR.resolve()):
@@ -836,10 +861,8 @@ def write_audit(state: ClaimState) -> dict:
         with path.open("a", encoding="utf-8") as fh:
             fh.write(json.dumps(record, default=str) + "\n")
     except OSError as exc:
-        notes.append(f"Audit line not written ({exc}); the record is in this response.")
-    return {"audit_id": audit_id,
-            "response": {**resp, "notes": resp["notes"] + notes, "audit_id": audit_id,
-                         "audit": json.loads(json.dumps(record, default=str))}}
+        return [f"Audit line not written ({exc}); the record is in this response."]
+    return []
 
 
 # --------------------------------------------------------------------------- #
@@ -883,6 +906,447 @@ def _route_invoice(state: ClaimState) -> str:
     return "no_invoice_rule" if needed else "decide"
 
 
+# =========================================================================== #
+# Stockist sales: a subgraph with its own state (SCHEME_SALES_BUILD_PLAN.md step 3)
+# =========================================================================== #
+# SEQUENTIAL validate_inputs -> lookup_stockist -> resolve_batch_or_sku -> gather_sales
+# PARALLEL   order_history | scheme_orders | returns   (each writes its own state key)
+# FAN IN     build_response (sections A, B, C) -> explain (model) -> write_audit
+# It reads and checks only: it never places or changes an order. The model only classified
+# the message (main graph) and writes the explanation from the facts; code does every number.
+# The node names build_response and write_audit are the same as in the claim graph; the
+# functions behind them are build_sales_response and write_sales_audit.
+
+SALES_DECIDED_BY = "RSM (Sales)"
+REPORT = "REPORT"
+SALES_SECTIONS = ("order_history", "scheme_orders", "returns")
+
+
+class SalesState(TypedDict, total=False):
+    request: dict          # {stockist_codes, batch_nos, sku_codes, product_texts, start, end,
+                           #  intake}: the codes as the message or the user gave them
+    inputs: dict           # one stockist, at most one batch and one SKU, the period
+    stockist: dict | None
+    batch: dict | None
+    sku: dict | None
+    mode: str | None       # "detail": one SKU | "summary": every SKU, the user picks one
+    lines: list            # order lines of this stockist (+ SKU), every date (gather_sales)
+    claims: list           # register claims of this stockist (+ SKU, or the batch)
+    batch_rows: dict       # batch_no -> invoice rows of that batch to this stockist
+    summary: list | None   # summary mode: one row per SKU
+    history: dict | None   # A, written by order_history
+    schemes: list | None   # B, written by scheme_orders
+    returned: dict | None  # C, written by returns
+    status: str | None     # REJECTED | NOT_FOUND when it stops early, else REPORT
+    reasons: Annotated[list, operator.add]
+    reason_codes: Annotated[list, operator.add]
+    notes: Annotated[list, operator.add]
+    evidence: Annotated[list, operator.add]
+    model_calls: Annotated[list, operator.add]
+    explanation: str | None
+    response: dict
+    audit_id: str
+
+
+def _codes(values, norm) -> list[str]:
+    return list(dict.fromkeys(c for c in (norm(v) for v in values or []) if c))
+
+
+def validate_inputs(state: SalesState) -> dict:
+    """One stockist (required), at most one batch and one SKU, and the period (default: all
+    data). Shape only; the lookups come next."""
+    req = state["request"]
+    stockists = _codes(req.get("stockist_codes"), normalise_stockist)
+    batches = _codes(req.get("batch_nos"), normalise_batch)
+    skus = _codes(req.get("sku_codes"), normalise_sku)
+    if not stockists:
+        return _stop(REJECTED, "A stockist code is required.", "no_stockist")
+    if len(stockists) > 1:
+        return _stop(REJECTED, f"Give one stockist code at a time ({', '.join(stockists)}).",
+                     "several_stockists")
+    if len(batches) > 1 or len(skus) > 1:
+        return _stop(REJECTED, "Give at most one batch and one SKU at a time "
+                               f"({', '.join(batches + skus)}).", "several_items")
+    start, end = _to_date(req.get("start")), _to_date(req.get("end"))
+    if (req.get("start") and start is None) or (req.get("end") and end is None):
+        return _stop(REJECTED, "The period dates are not valid dates (use yyyy-mm-dd).",
+                     "bad_period")
+    start, end = start or config.DATA_START, end or tools.as_of.invoke({})
+    if start > end:
+        return _stop(REJECTED, f"The period starts ({start}) after it ends ({end}).", "bad_period")
+    return {"inputs": {"stockist_code": stockists[0], "batch_no": (batches or [None])[0],
+                       "sku_code": (skus or [None])[0], "start": start, "end": end,
+                       "product_texts": req.get("product_texts") or []}}
+
+
+def _sales_stop(v: dict) -> dict:
+    code = "not_found" if v["status"] == NOT_FOUND else "batch_sku_differ"
+    return _stop(v["status"], v["reason"], code)
+
+
+def lookup_stockist(state: SalesState) -> dict:
+    """The stockist must be in stockist_master, else NOT_FOUND."""
+    code = state["inputs"]["stockist_code"]
+    row = tools.stockist.invoke({"stockist_code": code})
+    v = rules.check_sales_inputs(code, row)
+    if v["status"]:
+        return _sales_stop(v)
+    return {"stockist": row, "evidence": _ev(row, ("stockist_code", "stockist_name", "cnf_code",
+                                                   "city"))}
+
+
+def resolve_batch_or_sku(state: SalesState) -> dict:
+    """A batch gives its SKU; an SKU must be in sku_master; both given and different ->
+    REJECTED. Neither (a product name alone included) -> summary: list the stockist's SKUs."""
+    i = state["inputs"]
+    batch_row = tools.batch.invoke({"batch_no": i["batch_no"]}) if i["batch_no"] else None
+    sku_row = tools.sku.invoke({"sku_code": i["sku_code"]}) if i["sku_code"] else None
+    v = rules.check_sales_inputs(i["stockist_code"], state["stockist"], i["batch_no"], batch_row,
+                                 i["sku_code"], sku_row)
+    if v["status"]:
+        return _sales_stop(v)
+    if v["sku_code"] is None:
+        notes = []
+        if i["product_texts"]:
+            named = ", ".join(repr(p) for p in i["product_texts"])
+            notes.append(f"The message names {named}; a product name is never matched to an "
+                         "SKU code. Pick one of the stockist's SKUs below.")
+        return {"mode": "summary", "notes": notes}
+    sku = sku_row or tools.sku.invoke({"sku_code": v["sku_code"]})
+    return {"mode": "detail", "batch": batch_row, "sku": sku,
+            "evidence": _ev(batch_row, ("batch_no", "sku_code", "mfg_date", "expiry_date"))
+            + _ev(sku, ("sku_code", "product_description", "pack", "pts_inr"))}
+
+
+def gather_sales(state: SalesState) -> dict:
+    """Every lookup the sections need, once: the order lines (scheme lines are the lines with
+    a scheme code), the claims, and the invoice rows of the batch and of each returned batch."""
+    i = state["inputs"]
+    stk = i["stockist_code"]
+    if state["mode"] == "summary":
+        lines = tools.stockist_order_lines.invoke({"stockist_code": stk})
+        claims = tools.stockist_claims.invoke({"stockist_code": stk})
+        rows = rules.sku_summary(lines, claims)
+        for r in rows:
+            r["product_description"] = (tools.sku.invoke({"sku_code": r["sku_code"]}) or {}).get(
+                "product_description")
+        return {"lines": lines, "claims": claims, "summary": rows}
+    sku, batch = state["sku"]["sku_code"], i["batch_no"]
+    lines = tools.stockist_order_lines.invoke({"stockist_code": stk, "sku_code": sku})
+    claims = tools.stockist_claims.invoke({"stockist_code": stk, "sku_code": sku,
+                                           "batch_no": batch})
+    wanted = list(dict.fromkeys(([batch] if batch else [])
+                                + [c["batch_no"] for c in claims if c["batch_no"]]))
+    batch_rows = {b: tools.stockist_batch_invoices.invoke({"stockist_code": stk, "batch_no": b})
+                  for b in wanted}
+    notes = []
+    if batch:
+        note = rules.batch_not_invoiced_note(batch, stk, batch_rows[batch])
+        if note:
+            notes.append(f"{note} The {sku} history is shown.")
+    return {"lines": lines, "claims": claims, "batch_rows": batch_rows, "notes": notes}
+
+
+# --- parallel: each section writes its own state key -------------------------- #
+
+def order_history(state: SalesState) -> dict:
+    """A. Order history by month and in total (rules.order_history)."""
+    i = state["inputs"]
+    return {"history": rules.order_history(state["lines"], state["sku"].get("pts_inr"),
+                                           i["start"], i["end"])}
+
+
+def scheme_orders(state: SalesState) -> dict:
+    """B. One row per scheme code, with its checks (rules.scheme_orders)."""
+    i = state["inputs"]
+    return {"schemes": rules.scheme_orders(state["lines"], state["sku"].get("pts_inr"),
+                                           i["start"], i["end"])}
+
+
+def returns(state: SalesState) -> dict:
+    """C. The claims in the period, and the share of each returned batch received on scheme."""
+    i = state["inputs"]
+    claims = [c for c in state["claims"]
+              if c["claim_date"] is None or i["start"] <= c["claim_date"] <= i["end"]]
+    shares = {b: rules.share_on_scheme(rows) for b, rows in state["batch_rows"].items()}
+    return {"returned": rules.returns_summary(claims, shares)}
+
+
+# --- fan in -------------------------------------------------------------------- #
+
+def _by_check(scheme: dict) -> dict:
+    return {c["name"]: c for c in scheme["checks"]}
+
+
+def _sales_headline(state: SalesState) -> str:
+    """The report in one paragraph, from code: facts only, no advice."""
+    i, stk = state["inputs"], state["stockist"]
+    head = f"{stk['stockist_name']} ({stk['stockist_code']})"
+    period = f"{_jsonable(i['start'])} to {_jsonable(i['end'])}"
+    if state.get("mode") == "summary":
+        return f"{head}, {period}: bought {len(state['summary'])} SKUs."
+    sku, t, schemes = state["sku"], state["history"]["total"], state["schemes"]
+    r = state["returned"]["totals"]
+    moq = [_by_check(s)["moq"]["outcome"] for s in schemes]
+    above = sum(1 for s in schemes if _by_check(s)["terms"]["outcome"] == FAIL)
+    outside = sum(1 for s in schemes if _by_check(s)["window"]["outcome"] == FAIL)
+    cut = sum(1 for s in schemes if s["supplied"] == 0)
+    ordered = rules.fmt_int(t["ordered"]) if t["ordered"] is not None else "not known"
+    return (f"{head}, {sku['sku_code']} {sku.get('product_description') or ''}, {period}: "
+            f"{t['order_lines']} order lines; {ordered} packs ordered, "
+            f"{rules.fmt_int(t['supplied'])} supplied ({rules.fmt_int(t['free'])} free). "
+            f"{len(schemes)} scheme orders: minimum order met on {moq.count(PASS)}, not met on "
+            f"{moq.count(FAIL)}, cannot be checked on {moq.count(UNKNOWN)}; free packs above "
+            f"the terms on {above}; outside the circular on {outside}; nothing supplied on "
+            f"{cut}. Returns: {r['claims']} claims, {rules.fmt_int(r['packs_returned'])} packs, "
+            f"INR {rules.fmt_inr(r['credited_inr'])} credited. "
+            f"{rules.scheme_stock_norm()['reason']}")
+
+
+def _sales_evidence(state: SalesState) -> list[dict]:
+    """Data rows behind the report: invoice lines and claims in the period, and the invoice
+    rows of each returned batch. One row per source row."""
+    i = state["inputs"]
+    rows = []
+    for ln in state.get("lines", []):
+        if i["start"] <= ln["invoice_date"] <= i["end"]:
+            vals = {"invoice_no": ln["invoice_no"], "invoice_date": _jsonable(ln["invoice_date"]),
+                    "sku_code": ln["sku_code"], "ordered": ln["ordered"], "paid": ln["paid"],
+                    "free": ln["free"], "scheme_code": ln["scheme_code"]}
+            rows += [tools.evidence_row(ref, vals) for ref in ln["evidence"]]
+    for c in (state.get("returned") or {}).get("claims", []):
+        vals = {k: _jsonable(c[k]) for k in ("claim_no", "claim_date", "batch_no", "qty_claimed",
+                                              "status", "credit_note_no", "claim_value_inr",
+                                              "credit_value_inr")}
+        rows += [tools.evidence_row(ref, vals) for ref in c["evidence"]]
+    for b, brs in (state.get("batch_rows") or {}).items():
+        for r in brs:
+            vals = {"invoice_no": r["invoice_no"], "batch_no": b, "paid": r["paid"],
+                    "free": r["free"], "scheme_code": r["scheme_code"]}
+            rows += [tools.evidence_row(ref, vals) for ref in r["evidence"]]
+    seen, out = set(), []
+    for r in rows:
+        if (r["source"], r["row"]) not in seen:
+            seen.add((r["source"], r["row"]))
+            out.append(r)
+    return out
+
+
+def _sales_policy(schemes: list) -> list[dict]:
+    """The clauses behind the report: every scheme check, plus PTS valuation (§2.3), FOC at
+    PTS (§4.6), no back orders (Sch. 2 §2.4) and claims at PTS (§5.7)."""
+    out = []
+    for c in [c for s in schemes for c in s["checks"]] + [rules.scheme_stock_norm()]:
+        item = {"source": c["doc"], "clause": c["clause"], "page": c["page"]}
+        if item not in out:
+            out.append(item)
+    for p in (config.STOCKIST_MARGIN, config.FOC_VALUED_AT, config.CNF_SHORT_SUPPLY_NO_BACKORDER,
+              config.CLAIM_VALUED_AT):
+        item = {"source": p.doc, "clause": p.section, "page": p.page}
+        if item not in out:
+            out.append(item)
+    return out
+
+
+def _batch_block(state: SalesState) -> dict | None:
+    """The batch asked about: its SKU and dates, and every invoice of it to this stockist with
+    the share received on scheme (a fact only). None when no batch was given."""
+    b = state.get("batch")
+    if not b:
+        return None
+    rows = (state.get("batch_rows") or {}).get(b["batch_no"], [])
+    return {**{k: b.get(k) for k in ("batch_no", "sku_code", "mfg_date", "expiry_date")},
+            "invoiced": rules.share_on_scheme(rows)}
+
+
+def build_sales_response(state: SalesState) -> dict:
+    """Node build_response: AGENTS.md §7 contract with sections A (order_history), B
+    (scheme_orders) and C (returns), the evidence rows and the §4.5 line."""
+    status = state.get("status") or REPORT
+    stopped = bool(state.get("status"))
+    stk, sku = state.get("stockist") or {}, state.get("sku") or {}
+    schemes = state.get("schemes") or []
+    rec = (f"{PREFIX.get(status, status)}: " + " ".join(state.get("reasons", [])) if stopped
+           else _sales_headline(state))
+    detail = not stopped and state.get("mode") == "detail"
+    resp = {
+        "flow": "stockist_sales",
+        "status": status,
+        "mode": None if stopped else state.get("mode"),
+        "recommendation": rec,
+        "decided_by": SALES_DECIDED_BY,
+        "intake": (state.get("request") or {}).get("intake") or {},
+        "inputs": state.get("inputs") or {},
+        "stockist": {k: stk.get(k) for k in ("stockist_code", "stockist_name", "cnf_code", "city")}
+        if stk else None,
+        "sku": {k: sku.get(k) for k in ("sku_code", "product_description", "pack", "pts_inr")}
+        if sku else None,
+        "fields": {"stockist_code": (state.get("inputs") or {}).get("stockist_code"),
+                   "sku_code": sku.get("sku_code"),
+                   "batch_no": (state.get("batch") or {}).get("batch_no"),
+                   "mode": None if stopped else state.get("mode"),
+                   "start": (state.get("inputs") or {}).get("start"),
+                   "end": (state.get("inputs") or {}).get("end")},
+        "batch": _batch_block(state) if detail else None,
+        "order_history": state.get("history") if detail else None,       # A
+        "scheme_orders": schemes if detail else None,                    # B
+        "returns": state.get("returned") if detail else None,            # C
+        "summary": state.get("summary"),
+        "stock_norm": rules.scheme_stock_norm()["reason"] if detail else None,
+        "lines": [{"scheme_code": s["scheme_code"], **c} for s in schemes for c in s["checks"]],
+        # summary mode: the counts per SKU come from primary_sales and expiry_claims for that
+        # stockist + SKU; the rows are listed once the user picks an SKU
+        "evidence": state.get("evidence", [])
+        + (_sales_evidence(state) + _sales_policy(schemes) if detail else []),
+        "notes": state.get("notes", []),
+        "reasons": state.get("reasons", []),
+        "reason_codes": list(dict.fromkeys(state.get("reason_codes", []))),
+        "ask": ("Pick one SKU (or batch) to see its orders, scheme orders and returns."
+                if not stopped and state.get("mode") == "summary" else None),
+        "explanation": None,
+        "usage": llm.summarise(state.get("model_calls", [])),
+    }
+    return {"response": _jsonable(resp)}
+
+
+def _sales_facts(state: SalesState) -> dict:
+    """What the model may restate: the headline and the numbers behind it."""
+    resp = state["response"]
+    facts = {"headline": resp["recommendation"], "stockist": resp["stockist"],
+             "sku": resp["sku"], "period": {"from": resp["inputs"]["start"],
+                                             "to": resp["inputs"]["end"]},
+             "notes": resp["notes"]}
+    if resp["mode"] == "summary":
+        facts["skus"] = [{k: r[k] for k in ("sku_code", "product_description", "order_lines",
+                                            "scheme_orders", "free", "claims")}
+                         for r in resp["summary"]]
+        return facts
+    t = resp["order_history"]["total"]
+    facts["order_history"] = {k: t[k] for k in ("order_lines", "ordered", "paid", "free",
+                                                "supplied", "cut", "value_inr")}
+    facts["scheme_orders"] = [
+        {"scheme_code": s["scheme_code"], "dates": s["dates"], "ordered": s["ordered"],
+         "paid": s["paid"], "free": s["free"], "notes": s["notes"],
+         "checks": {c["name"]: c["reason"] for c in s["checks"]}}
+        for s in resp["scheme_orders"]]
+    facts["returns"] = resp["returns"]["totals"]
+    facts["stock_norm"] = resp["stock_norm"]
+    return facts
+
+
+def explain(state: SalesState) -> dict:
+    """Plain English from the facts above only (model). The headline is used if the model
+    fails, or adds a number, advice or a cause. No model call for a stopped request."""
+    resp = state["response"]
+    if state.get("status"):
+        return {"explanation": resp["recommendation"],
+                "response": {**resp, "explanation": resp["recommendation"]}}
+    calls: list = []
+    text = llm.explain(_sales_facts(state), usage=calls)
+    usage = llm.summarise(state.get("model_calls", []) + calls)
+    return {"explanation": text, "model_calls": calls,
+            "response": {**resp, "explanation": text, "usage": usage}}
+
+
+def write_sales_audit(state: SalesState) -> dict:
+    """Node write_audit: one JSON line per stockist_sales run (never under data/)."""
+    audit_id = uuid.uuid4().hex[:12]
+    resp = state["response"]
+    record = {
+        "audit_id": audit_id,
+        "timestamp": datetime.now(timezone.utc).isoformat(timespec="seconds"),
+        "flow": "stockist_sales",
+        "input": state["request"],
+        "inputs": resp["inputs"],
+        "status": resp["status"],
+        "mode": resp["mode"],
+        "recommendation": resp["recommendation"],
+        "checks": resp["lines"],
+        "notes": resp["notes"],
+        "usage": resp["usage"],
+    }
+    notes = _append_audit(record)
+    return {"audit_id": audit_id,
+            "response": {**resp, "notes": resp["notes"] + notes, "audit_id": audit_id,
+                         "audit": json.loads(json.dumps(record, default=str))}}
+
+
+# --- sales routing and wiring --------------------------------------------------- #
+
+def _sales_next(next_node: str):
+    """A node that stopped the request goes straight to build_response."""
+    def route_or_stop(state: SalesState) -> str:
+        return "build_response" if state.get("status") else next_node
+    return route_or_stop
+
+
+def _route_sales(state: SalesState):
+    """One SKU: fan out to the three sections. Summary mode or stopped: build_response."""
+    if state.get("status") or state.get("mode") != "detail":
+        return "build_response"
+    return list(SALES_SECTIONS)
+
+
+def build_stockist_sales_graph():
+    g = StateGraph(SalesState)
+    for fn in (validate_inputs, lookup_stockist, resolve_batch_or_sku, gather_sales,
+               order_history, scheme_orders, returns):
+        g.add_node(fn.__name__, fn)
+    g.add_node("build_response", build_sales_response, defer=True)  # waits for all three
+    g.add_node("explain", explain)
+    g.add_node("write_audit", write_sales_audit)
+
+    g.add_edge(START, "validate_inputs")
+    g.add_conditional_edges("validate_inputs", _sales_next("lookup_stockist"),
+                            ["lookup_stockist", "build_response"])
+    g.add_conditional_edges("lookup_stockist", _sales_next("resolve_batch_or_sku"),
+                            ["resolve_batch_or_sku", "build_response"])
+    g.add_conditional_edges("resolve_batch_or_sku", _sales_next("gather_sales"),
+                            ["gather_sales", "build_response"])
+    g.add_conditional_edges("gather_sales", _route_sales,
+                            list(SALES_SECTIONS) + ["build_response"])  # fan out
+    for n in SALES_SECTIONS:                                           # fan in
+        g.add_edge(n, "build_response")
+    g.add_edge("build_response", "explain")
+    g.add_edge("explain", "write_audit")
+    g.add_edge("write_audit", END)
+    return g.compile()
+
+
+stockist_sales_graph = build_stockist_sales_graph()
+
+
+def stockist_sales(state: ClaimState) -> dict:
+    """Main-graph node for STOCKIST_SALES: runs the stockist_sales subgraph on the codes the
+    message wrote (kept by code, never by the model) plus the stockist code the user entered.
+    No claim node runs."""
+    e = state.get("entities") or {}
+    stockists = list(e.get("stockist_codes") or [])
+    if state.get("email_stockist") and state["email_stockist"] not in stockists:
+        stockists.append(state["email_stockist"])
+    request = {"stockist_codes": stockists, "batch_nos": e.get("batch_nos") or [],
+               "sku_codes": e.get("sku_codes") or [], "product_texts": e.get("product_texts") or [],
+               "intake": state.get("intake")}
+    final = stockist_sales_graph.invoke({"request": request,
+                                         "model_calls": state.get("model_calls") or [],
+                                         "notes": state.get("notes") or []})
+    return {"response": final["response"]}
+
+
+def run_stockist_sales(request: dict) -> dict:
+    """Run the stockist_sales subgraph on {stockist_code, batch_no?, sku_code?, start?, end?}."""
+    def one(key):
+        return [request[key]] if request.get(key) else []
+    started = time.perf_counter()
+    final = stockist_sales_graph.invoke({"request": {
+        "stockist_codes": one("stockist_code"), "batch_nos": one("batch_no"),
+        "sku_codes": one("sku_code"), "start": request.get("start"), "end": request.get("end"),
+        "intake": {"how": "code: codes given"}}})
+    resp = final["response"]
+    resp["usage"]["run_seconds"] = round(time.perf_counter() - started, 3)
+    return resp
+
+
 # --------------------------------------------------------------------------- #
 # Wiring
 # --------------------------------------------------------------------------- #
@@ -892,9 +1356,9 @@ CHECK_NODES = FOUR  # node names: window, invoice, quantity, earlier
 
 def build_claim_check_graph():
     g = StateGraph(ClaimState)
-    for fn in (check_input, classify_request, not_supported, identify_claim, existing_claim,
-               new_claim_eligibility, gather_context, window, invoice, quantity, earlier,
-               no_invoice_rule):
+    for fn in (check_input, classify_request, not_supported, stockist_sales, identify_claim,
+               existing_claim, new_claim_eligibility, gather_context, window, invoice, quantity,
+               earlier, no_invoice_rule):
         g.add_node(fn.__name__, fn)
     # decide is deferred: it runs only once every pending branch (the four checks, and the
     # no-invoice rule when it runs) has finished.
@@ -908,6 +1372,7 @@ def build_claim_check_graph():
     g.add_conditional_edges("classify_request", route,
                             sorted(set(INTENT_ROUTES.values())) + ["decide"])
     g.add_edge("not_supported", "decide")
+    g.add_edge("stockist_sales", END)  # the subgraph built, explained and audited the reply
     g.add_conditional_edges("identify_claim", _route_identified,
                             ["existing_claim", "new_claim_eligibility", "decide"])
     g.add_conditional_edges("existing_claim", _route_stop("gather_context"),
@@ -957,9 +1422,10 @@ REASON_LABELS = {
                        f"({config.NO_INVOICE_LEDGER_ROUTE_FROM.cite()})"),
     "quantity_fail": f"Above the quantity invoiced ({config.CLAIM_QTY_LIMIT.cite()})",
     "quantity_unknown": "Packs invoiced not known",
-    "exact_repeat": f"Exact repeat of an earlier claim ({config.CNF_CLAIM_CHECKS.cite()})",
-    "earlier_claim": f"Earlier claim on the same stockist and batch ({config.CNF_CLAIM_CHECKS.cite()})",
-    "batch_predates_data": "Batch predates the data: escalate, do not reject",
+    "earlier_claim": ("Earlier claim on the same stockist and batch "
+                      f"({config.DUPLICATE_CLAIM_CHECK.cite()})"),
+    "batch_not_in_master": "Batch not in the batch master: it cannot be checked",
+    "other_party": f"Claim for another party ({config.NO_CREDIT_TO_OTHER_PARTY.cite()})",
     "missing_fields": "Required field missing",
     "not_found": "Not found",
 }
@@ -1034,11 +1500,14 @@ def run_batch(status: str = "Pending") -> dict:
 #   {"request_type": "claim_check", "input": {"email_id": ...[, "stockist_code": ...]}}
 #   {"request_type": "claim_check", "input": {"message": ...[, "stockist_code", "received_date"]}}
 #   {"request_type": "claim_check", "input": {"status": "Pending"}}  -> batch summary
+#   {"request_type": "stockist_sales", "input": {"stockist_code"[, "batch_no", "sku_code",
+#                                                "start", "end"]}}     -> sales report
 #   {"question": "<claim number, email ID, or a pasted message>"[, "stockist_code", ...]}
-# Every input goes through check_input -> classify_request -> route; a bare claim number
-# needs no model.
+# A question goes through check_input -> classify_request -> route (a bare claim number
+# needs no model); the classifier's intent picks the claim check or the sales report.
 
-REQUEST_TYPES = ("claim_check",)
+REQUEST_TYPES = ("claim_check", "stockist_sales")
+SALES_INPUT_KEYS = ("stockist_code", "batch_no", "sku_code", "start", "end")
 
 
 def handle_ask(body: dict) -> dict:
@@ -1051,6 +1520,11 @@ def handle_ask(body: dict) -> dict:
         inp = body["input"]
         if not isinstance(inp, dict):
             raise ValueError("input must be an object.")
+        if rtype == "stockist_sales":
+            unknown = set(inp) - set(SALES_INPUT_KEYS)
+            if unknown:
+                raise ValueError(f"Unknown input fields {sorted(unknown)}; use {SALES_INPUT_KEYS}.")
+            return {"request_type": rtype, **run_stockist_sales(inp)}
         if "status" in inp:
             return {"request_type": rtype, **run_batch(inp["status"])}
         unknown = set(inp) - set(INPUT_KEYS)

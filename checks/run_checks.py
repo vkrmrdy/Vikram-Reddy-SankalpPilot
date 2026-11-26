@@ -3,11 +3,14 @@
     python checks/run_checks.py          # placeholder model (offline, recorded outputs)
     python checks/run_checks.py --live   # the configured model (OPENROUTER_API_KEY)
 
-Each row names its flow (claim_check or intake: a label for the report; every input goes
-through the same /api/ask pipeline), its input (JSON; {"message": "x", "repeat": 6000} builds
-a 6,000-character message) and what must hold:
+Each row names its flow and its input (JSON; {"message": "x", "repeat": 6000} builds a
+6,000-character message). claim_check and intake rows go to /api/ask as request_type
+"claim_check" (intake is a label for the report); stockist_sales rows as "stockist_sales".
+What must hold:
   expect_status     exact status
-  expect_lines      exact {check name: outcome}; {} means no checks ran
+  expect_lines      claims: exact {check name: outcome}; {} means no checks ran.
+                    stockist_sales: {"<scheme_code> <check>": outcome} for the rows listed only
+                    ("* <check>" = every scheme row); {} means no scheme rows
   expect_fields     these response fields equal these values
   expect_value_inr  claim value, to the paisa (blank: not checked)
   expect_codes      exact set of reason codes
@@ -45,15 +48,39 @@ def _input(cell: str) -> dict:
     return inp
 
 
+REQUEST_TYPE = {"stockist_sales": "stockist_sales"}  # every other flow: claim_check
+
+
+def _sales_lines(want: dict, resp: dict) -> list[str]:
+    """A sales report has one line per scheme check, keyed "<scheme_code> <check>". Only the
+    keys listed are checked; "* <check>" means every scheme row; {} means no scheme rows."""
+    got = {f"{l['scheme_code']} {l['name']}": l["outcome"] for l in resp.get("lines", [])}
+    if not want:
+        return [f"lines: {len(got)} scheme checks, expected none"] if got else []
+    misses = []
+    for key, outcome in want.items():
+        scheme, _, name = key.partition(" ")
+        if scheme == "*":
+            outs = sorted({v for k, v in got.items() if k.partition(" ")[2] == name})
+            if outs != [outcome]:
+                misses.append(f"lines {key}: {outs} != [{outcome!r}]")
+        elif got.get(key) != outcome:
+            misses.append(f"lines {key}: {got.get(key)} != {outcome}")
+    return misses
+
+
 def check_row(row: dict, resp: dict) -> list[str]:
     """Every expectation that does not hold, as a short message."""
     misses = []
     if resp.get("status") != row["expect_status"]:
         misses.append(f"status {resp.get('status')} != {row['expect_status']}")
     want_lines = json.loads(row["expect_lines"] or "{}")
-    got_lines = {l["name"]: l["outcome"] for l in resp.get("lines", [])}
-    if got_lines != want_lines:
-        misses.append(f"lines {got_lines} != {want_lines}")
+    if row["flow"] == "stockist_sales":
+        misses += _sales_lines(want_lines, resp)
+    else:
+        got_lines = {l["name"]: l["outcome"] for l in resp.get("lines", [])}
+        if got_lines != want_lines:
+            misses.append(f"lines {got_lines} != {want_lines}")
     for k, v in json.loads(row["expect_fields"] or "{}").items():
         if resp.get("fields", {}).get(k) != v:
             misses.append(f"fields.{k} {resp.get('fields', {}).get(k)!r} != {v!r}")
@@ -78,12 +105,13 @@ def main(argv: list[str]) -> int:
 
     rows = list(csv.DictReader(CHECK_SET.open(encoding="utf-8", newline="")))
     failed = 0
-    print(f"{'id':5}{'flow':13}{'status':25}result")
+    print(f"{'id':5}{'flow':16}{'status':25}result")
     for row in rows:
-        resp = handle_ask({"request_type": "claim_check", "input": _input(row["input"])})
+        rtype = REQUEST_TYPE.get(row["flow"], "claim_check")
+        resp = handle_ask({"request_type": rtype, "input": _input(row["input"])})
         misses = check_row(row, resp)
         failed += bool(misses)
-        print(f"{row['id']:5}{row['flow']:13}{resp.get('status', '?'):25}"
+        print(f"{row['id']:5}{row['flow']:16}{resp.get('status', '?'):25}"
               f"{'ok' if not misses else 'FAIL'}")
         for m in misses:
             print(f"       - {m}")

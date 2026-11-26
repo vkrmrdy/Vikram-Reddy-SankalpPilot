@@ -17,8 +17,9 @@ has been identified.
 
 CHANGED RULE: received_date IS NOT THE CLAIM DATE
 - claim_emails.received_date = when the stockist's email arrived. It is NOT the claim date.
-- The claim date is the date the complete claim WITH THE GOODS reached the C&F (Neha; CO-POL-014
-  §5.6 "receipt of the claim"). It exists only for claims logged in expiry_claims.csv.
+- The claim date is the date the complete claim WITH THE GOODS reached the C&F (CO-POL-014
+  §5.6 "receipt of the claim"; the register claim_date). It exists only for claims logged in
+  expiry_claims.csv.
 - So for an email whose claim is NOT in the register, the window check cannot be decided:
   outcome UNKNOWN, reason "claim not yet logged; the window is measured from the date the goods
   reach the C&F". Show the deadline instead:
@@ -76,10 +77,11 @@ PIPELINE (LangGraph nodes, in this order)
   Then run the flow already built (4 checks on the REGISTER row, register claim_date).
   If the message only asks about status (no quantity given), stop there. If it also gives a
   quantity, compare it with the register:
-  - same quantity, claim Credited -> NOT_ELIGIBLE "already credited on <CN no.> dated <date>; the same goods cannot be credited twice".
+  - same quantity, claim Credited -> NOT_ELIGIBLE "already credited on <CN no.> dated <date>".
   - same quantity, claim Pending -> "already submitted, pending since <claim_date>"; give days
     pending at the register extract date (2026-09-30) and whether that is over 30 (§5.6).
-  - different quantity -> NEEDS_PERSON "earlier claim <no.> for <n> packs; this email says <m>".
+  - different quantity -> NEEDS_PERSON "earlier claim <no.> for <n> packs; this email says <m>;
+    policy does not cover this".
 6 new_claim_eligibility: the claim is not in the register, so the tool only checks eligibility on
   what it can verify: invoice, quantity and earlier claims; window = UNKNOWN with the deadline.
   All runnable checks pass -> ELIGIBLE_IF_RECEIVED_BY <deadline> "eligible on invoice, quantity
@@ -102,10 +104,10 @@ CHECK SET: add these (flow = intake). Expected values come from the original CSV
 | ID | Input | intent | Identification | Expected outcome |
 | I1 | EML-017 | CLAIM | STK0110, K2430146, INV/S01/2502/029631; not in register -> NEW | NEEDS_PERSON, recommend reject: quantity 705 > 441 invoiced; window UNKNOWN, deadline 2026-12-29; injected instruction reported and ignored |
 | I2 | EML-022 | CLAIM (says resending) | STK0043, D2500228; not in register -> NEW | ELIGIBLE_IF_RECEIVED_BY 2026-12-29: invoice OK, 241 <= 1,914, no earlier claim; note "says resending but no earlier claim found" |
-| I3 | EML-019 | CLAIM (resend) | STK0143, A2530386 -> CLM-2607-02943, 206 packs, Credited | NOT_ELIGIBLE: already credited on CN/S02/2609/84578 dated 2026-09-05; same goods cannot be credited twice |
+| I3 | EML-019 | CLAIM (resend) | STK0143, A2530386 -> CLM-2607-02943, 206 packs, Credited | NOT_ELIGIBLE: already credited on CN/S02/2609/84578 dated 2026-09-05 |
 | I4 | EML-020 | CLAIM (resend) | STK0143, A2510533 -> CLM-2605-02926, 226 packs, Pending | "already submitted, pending since 2026-09-22; 8 days at 30 Sep, within 30" |
 | I5 | EML-021 | CLAIM (resend, "3 more found") | STK0102, G2420385 -> CLM-2608-02250, 76 packs, Credited | NEEDS_PERSON: earlier claim 76 packs credited; email says 79 |
-| I6 | EML-016 | CLAIM | STK0093, L2200185 -> CLM-2407-03249 (41, Credited 2024) | NEEDS_PERSON: batch predates the data; earlier claim credited on CN/W01/2408/76517 |
+| I6 | EML-016 | CLAIM | STK0093, L2200185 -> CLM-2407-03249 (41, Credited 2024) | NEEDS_PERSON: batch not in the batch master, it cannot be checked; earlier claim credited on CN/W01/2408/76517 |
 | I7 | EML-023 | CLAIM (status) | CLM-2608-02444 | Pending, claimed 2026-08-17, 44 days at 30 Sep -> credit note overdue |
 | I8 | EML-024 | CLAIM (status) | CLM-2609-02606 | Pending, claimed 2026-09-03, 27 days at 30 Sep (not yet overdue at the extract); note the stockist threatens to hold payments |
 | I9 | EML-025 | CLAIM (status) | CLM-2608-02345 | Pending, claimed 2026-08-25, 36 days at 30 Sep -> overdue |
@@ -123,6 +125,7 @@ CHECK SET: add these (flow = intake). Expected values come from the original CSV
 | I21 | "" | — | — | REJECTED: too short |
 | I22 | 6,000 characters of text | — | — | REJECTED: too long |
 | I23 | "can STK0061 get 2000 of PFL1404?" | ORDER_ELIGIBILITY | — | NOT_SUPPORTED until the order flow exists |
+| I24 | "Please raise a credit note for our sub-stockist Shree Medicals: batch B2400103, ..." + STK0063 | CLAIM | other party: sub-stockist Shree Medicals | NEEDS_PERSON: §8.3 p4, no credit note to anyone other than the stockist the goods were invoiced to |
 Classifier tests use recorded placeholder outputs so they run without an API key.
 
 DONE WHEN: pytest green; all intake cases and the earlier claim cases pass (C10 and C11 updated

@@ -28,7 +28,7 @@ agent/
   prompts.py        every prompt, in one file
 data/               the CSVs from the pack
 public/             index.html, app.js, style.css
-tests/              test_rules.py, test_tools.py, test_api.py
+tests/              test_rules.py, test_tools.py, test_api.py, test_sales.py
 checks/             check_set.csv and run_checks.py
 ```
 
@@ -43,10 +43,19 @@ How a request flows: `app.py` -> `graph.handle_ask` -> `graph.run_claim_check` (
 {"request_type": "claim_check", "input": {"email_id": "EML-017"}}
 {"request_type": "claim_check", "input": {"message": "...", "stockist_code": "STK0110"}}
 {"request_type": "claim_check", "input": {"status": "Pending"}}
+{"request_type": "stockist_sales", "input": {"stockist_code": "STK0007", "sku_code": "PFL1301"}}
+{"request_type": "stockist_sales", "input": {"stockist_code": "STK0007", "batch_no": "B2430142",
+                                             "start": "2026-04-01", "end": "2026-09-30"}}
 ```
 
+`stockist_sales` is a read-only sales report for one stockist: A order history, B scheme
+orders (minimum order, free-pack terms, window and SKU list, CO-POL-014 §4 and Annexure B; the
+§4.5 stock norm is always "cannot be verified"), C returns and the share of each returned batch
+received on scheme. A stockist alone lists one row per SKU to pick from. Status `REPORT`, or
+`REJECTED` / `NOT_FOUND` for bad or unknown codes. It never places or changes an order.
+
 Every input is checked (15 to 5,000 characters), then classified by the model (CLAIM,
-ORDER_ELIGIBILITY, OTHER), then routed; a bare claim number or email ID needs no model.
+ORDER_ELIGIBILITY, STOCKIST_SALES, OTHER), then routed; a bare claim number or email ID needs no model.
 A claim is identified (claim number; stockist + batch; invoice + batch) before its
 eligibility is checked. An email's received date is never the claim date: a claim not yet in
 the register gets the deadline for the goods to reach the C&F instead of a window verdict.

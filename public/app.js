@@ -1,5 +1,5 @@
-// Claims tab. Plain JS. Every value from the server is shown as text (textContent), never
-// as HTML: email text and remarks are untrusted data.
+// Claims and Stockist sales tabs. Plain JS. Every value from the server is shown as text
+// (textContent), never as HTML: email text and remarks are untrusted data.
 
 const form = document.querySelector("#claim-form");
 const qInput = document.querySelector("#q");
@@ -9,6 +9,14 @@ const checkBtn = document.querySelector("#check-btn");
 const pendingBtn = document.querySelector("#pending-btn");
 const stateBox = document.querySelector("#state");
 const resultBox = document.querySelector("#result");
+const salesForm = document.querySelector("#sales-form");
+const salesStockist = document.querySelector("#sales-stockist");
+const salesItem = document.querySelector("#sales-item");
+const salesBtn = document.querySelector("#sales-btn");
+const TABS = {
+  claims: [document.querySelector("#tab-claims"), document.querySelector("#panel-claims")],
+  sales: [document.querySelector("#tab-sales"), document.querySelector("#panel-sales")],
+};
 
 const STATUS_LABEL = {
   PASS: "Pass",
@@ -19,8 +27,12 @@ const STATUS_LABEL = {
   ELIGIBLE_IF_RECEIVED_BY: "Eligible if received by",
   NOT_SUPPORTED: "Not supported",
   REJECTED: "Rejected",
+  REPORT: "Report",
 };
-const INTENT_LABEL = { CLAIM: "a claim", ORDER_ELIGIBILITY: "an order question", OTHER: "something else" };
+const INTENT_LABEL = {
+  CLAIM: "a claim", ORDER_ELIGIBILITY: "an order question", STOCKIST_SALES: "a sales report",
+  OTHER: "something else",
+};
 
 function statusLabel(r) {
   const label = STATUS_LABEL[r.status] || r.status;
@@ -33,9 +45,19 @@ const CHECK_LABEL = {
   earlier: "Earlier claim",
   no_invoice_rule: "No-invoice rule",
 };
+const SALES_CHECK_LABEL = {
+  moq: "Minimum order (MOQ)",
+  terms: "Free-pack terms",
+  window: "Window and SKU list",
+  stock_norm: "Stock norm",
+};
 const ICON = { PASS: "✓", FAIL: "✗", UNKNOWN: "?", NEEDS_PERSON: "?" };
 const CLAIM_ID = /(CLM-\d{4}-\d{5})/g;
 const inr = new Intl.NumberFormat("en-IN", { style: "currency", currency: "INR", minimumFractionDigits: 2 });
+const whole = new Intl.NumberFormat("en-IN");
+const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+const n = (x) => (x === null || x === undefined ? "—" : whole.format(x));
+const monthName = (key) => `${MONTHS[Number(key.slice(5, 7)) - 1]} ${key.slice(0, 4)}`; // "2026-09" -> "Sep 2026"
 
 // --- tiny DOM helper -------------------------------------------------------
 function el(tag, attrs = {}, ...children) {
@@ -69,8 +91,7 @@ function section(title, ...children) {
 
 // --- states ----------------------------------------------------------------
 function setBusy(busy, message) {
-  checkBtn.disabled = busy;
-  pendingBtn.disabled = busy;
+  for (const b of [checkBtn, pendingBtn, salesBtn]) b.disabled = busy;
   stateBox.replaceChildren();
   if (busy) {
     stateBox.append(el("div", { class: "state state-loading", role: "status" },
@@ -116,7 +137,21 @@ async function ask(body, busyMessage) {
   }
 }
 
+function showTab(name) {
+  for (const [key, [tab, panel]] of Object.entries(TABS)) {
+    const on = key === name;
+    tab.classList.toggle("is-active", on);
+    tab.setAttribute("aria-selected", on ? "true" : "false");
+    panel.hidden = !on;
+  }
+  stateBox.replaceChildren();
+  resultBox.replaceChildren();
+}
+for (const [key, [tab]] of Object.entries(TABS)) tab.addEventListener("click", () => showTab(key));
+
+// A claim number anywhere (also in a sales report) checks that claim on the Claims tab.
 function checkId(id) {
+  showTab("claims");
   qInput.value = id;
   if (form.requestSubmit) form.requestSubmit();
   else form.dispatchEvent(new Event("submit", { cancelable: true }));
@@ -137,6 +172,30 @@ form.addEventListener("submit", (event) => {
   ask(body, "Checking the claim…");
 });
 
+salesForm.addEventListener("submit", (event) => {
+  event.preventDefault();
+  const stockist = salesStockist.value.trim().toUpperCase();
+  const item = salesItem.value.trim().toUpperCase();
+  if (!stockist) {
+    showError("Enter a stockist code, for example STK0007.");
+    salesStockist.focus();
+    return;
+  }
+  // An SKU code is PFL + 4 digits; anything else is sent as a batch number. The server checks both.
+  const input = { stockist_code: stockist };
+  if (item) input[/^PFL\d{4}$/.test(item) ? "sku_code" : "batch_no"] = item;
+  ask({ request_type: "stockist_sales", input }, "Building the sales report…");
+});
+
+function showSales(stockist, item) {
+  showTab("sales");
+  salesStockist.value = stockist;
+  salesItem.value = item;
+  if (salesForm.requestSubmit) salesForm.requestSubmit();
+  else salesForm.dispatchEvent(new Event("submit", { cancelable: true }));
+  window.scrollTo({ top: 0, behavior: "smooth" });
+}
+
 pendingBtn.addEventListener("click", () => {
   ask({ request_type: "claim_check", input: { status: "Pending" } },
     "Checking every pending claim. This takes about 10 to 30 seconds…");
@@ -145,7 +204,8 @@ pendingBtn.addEventListener("click", () => {
 // --- render ----------------------------------------------------------------
 function render(r) {
   resultBox.replaceChildren();
-  if (r.mode === "batch") renderBatch(r);
+  if (r.flow === "stockist_sales") renderSales(r);
+  else if (r.mode === "batch") renderBatch(r);
   else renderClaim(r);
   markNeeded(r.missing_fields || []);
 }
@@ -186,37 +246,13 @@ function renderClaim(r) {
   const lines = r.lines || [];
   resultBox.append(section("Checks",
     lines.length
-      ? el("ul", { class: "checks" }, lines.map((l) =>
-          el("li", { class: "check" },
-            el("span", { class: `icon icon-${l.outcome}`, "aria-label": l.outcome }, ICON[l.outcome] || "?"),
-            el("div", {},
-              el("div", {}, el("span", { class: "check-name" }, CHECK_LABEL[l.name] || l.name),
-                el("span", { class: "check-outcome" }, l.outcome)),
-              el("p", { class: "check-reason" }, withClaimLinks(l.reason)),
-              el("div", { class: "cite" }, `${l.doc} ${l.clause}, p.${l.page}`)))))
+      ? el("ul", { class: "checks" }, lines.map((l) => checkItem(l, CHECK_LABEL)))
       : el("p", { class: "cite" }, r.status === "NOT_FOUND"
           ? "No checks ran: the input was not found."
           : "No checks ran: see the reason above.")));
 
   // 3 evidence
-  const ev = r.evidence || [];
-  if (ev.length) {
-    resultBox.append(section("Evidence",
-      el("div", { class: "table-wrap" },
-        el("table", { class: "stack" },
-          el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", {}, "Row key"), el("th", {}, "Values used"))),
-          el("tbody", {}, ev.map((e) => e.clause
-            ? el("tr", {},
-                el("td", { "data-label": "File" }, e.source),
-                el("td", { "data-label": "Row key" }, `${e.clause}, p.${e.page}`),
-                el("td", { "data-label": "Values used" }, "Policy clause"))
-            : el("tr", {},
-                el("td", { "data-label": "File" }, e.source),
-                el("td", { "data-label": "Row key" }, `row ${e.row}`),
-                el("td", { "data-label": "Values used" },
-                  el("ul", { class: "vals" }, Object.entries(e.values || {}).map(([k, v]) =>
-                    el("li", {}, el("span", { class: "k" }, `${k}: `), v === null ? "—" : String(v))))))))))));
-  }
+  if ((r.evidence || []).length) resultBox.append(evidenceSection(r.evidence));
 
   // 4 notes (repeat link, overdue credit note, ignored instruction, ...)
   const notes = [...(r.notes || [])];
@@ -241,6 +277,37 @@ function renderClaim(r) {
 
   // 6 footer
   resultBox.append(footer(r.usage, r.audit_id));
+}
+
+// One check as a row: icon, name, outcome, reason, clause and page. extra: more lines under it.
+function checkItem(l, labels, extra) {
+  return el("li", { class: "check" },
+    el("span", { class: `icon icon-${l.outcome}`, "aria-label": l.outcome }, ICON[l.outcome] || "?"),
+    el("div", {},
+      el("div", {}, el("span", { class: "check-name" }, labels[l.name] || l.name),
+        el("span", { class: "check-outcome" }, l.outcome)),
+      el("p", { class: "check-reason" }, withClaimLinks(l.reason)),
+      extra || null,
+      el("div", { class: "cite" }, `${l.doc} ${l.clause}, p.${l.page}`)));
+}
+
+// File + row key + the values used, or the policy clause and page.
+function evidenceSection(ev) {
+  return section("Evidence",
+    el("div", { class: ev.length > 20 ? "table-wrap scroll" : "table-wrap" },
+      el("table", { class: "stack" },
+        el("thead", {}, el("tr", {}, el("th", {}, "File"), el("th", {}, "Row key"), el("th", {}, "Values used"))),
+        el("tbody", {}, ev.map((e) => e.clause
+          ? el("tr", {},
+              el("td", { "data-label": "File" }, e.source),
+              el("td", { "data-label": "Row key" }, `${e.clause}, p.${e.page}`),
+              el("td", { "data-label": "Values used" }, "Policy clause"))
+          : el("tr", {},
+              el("td", { "data-label": "File" }, e.source),
+              el("td", { "data-label": "Row key" }, `row ${e.row}`),
+              el("td", { "data-label": "Values used" },
+                el("ul", { class: "vals" }, Object.entries(e.values || {}).map(([k, v]) =>
+                  el("li", {}, el("span", { class: "k" }, `${k}: `), v === null ? "—" : withClaimLinks(String(v))))))))))));
 }
 
 function footer(u = {}, auditId) {
@@ -327,4 +394,139 @@ function renderBatch(r) {
         body))));
 
   resultBox.append(footer(r.usage, null));
+}
+
+// --- stockist sales ------------------------------------------------------------
+function renderSales(r) {
+  const stopped = r.status !== "REPORT";
+  const f = r.fields || {};
+  const stk = r.stockist;
+  const sku = r.sku;
+  const b = r.batch;
+  const facts = [
+    ["Stockist", stk ? `${stk.stockist_name} (${stk.stockist_code})` : f.stockist_code],
+    ["C&F", stk && stk.cnf_code],
+    ["SKU", sku ? `${sku.sku_code} ${sku.product_description || ""}` : null],
+    ["Pack", sku && sku.pack],
+    ["PTS", sku && sku.pts_inr != null ? inr.format(sku.pts_inr) : null],
+    ["Batch", b ? `${b.batch_no} (mfg ${b.mfg_date}, expiry ${b.expiry_date})` : f.batch_no],
+    ["Period", !stopped && f.start ? `${f.start} to ${f.end}` : null],
+  ].filter(([, v]) => v);
+  const intake = r.intake || {};
+  resultBox.append(el("section", { class: "card decision" },
+    el("span", { class: `badge badge-${r.status}` }, STATUS_LABEL[r.status] || r.status),
+    facts.length ? el("ul", { class: "facts" }, facts.map(([k, v]) => el("li", {}, `${k} `, el("b", {}, v)))) : null,
+    el("p", { class: stopped ? "recommendation" : "headline" }, withClaimLinks(r.recommendation || "")),
+    r.explanation && r.explanation !== r.recommendation ? el("p", {}, r.explanation) : null,
+    el("p", { class: "decided-by" }, `For: ${r.decided_by}. Read and check only; no order is placed or changed.`),
+    r.ask ? el("div", { class: "ask", role: "alert" }, r.ask) : null,
+    (r.notes || []).map((x) => el("div", { class: "register" }, withClaimLinks(x))),
+    intake.intent ? el("p", { class: "cite" }, `Understood as ${INTENT_LABEL[intake.intent] || intake.intent}` +
+      (intake.reason ? `: ${intake.reason}` : ".")) : null,
+  ));
+  if (r.mode === "summary") renderSkuSummary(r);
+  if (r.mode === "detail") {
+    renderHistory(r.order_history);
+    renderSchemes(r.scheme_orders || []);
+    renderReturns(r.returns, b);
+  }
+  if (!stopped && (r.evidence || []).length) resultBox.append(evidenceSection(r.evidence));
+  resultBox.append(footer(r.usage, r.audit_id));
+}
+
+// No batch or SKU given: one row per SKU; "Show" opens that SKU's report.
+function renderSkuSummary(r) {
+  const stockist = (r.fields || {}).stockist_code;
+  resultBox.append(section("SKUs this stockist bought",
+    el("div", { class: "table-wrap" },
+      el("table", { class: "stack compact" },
+        el("thead", {}, el("tr", {}, ["SKU", "Product", "Order lines", "Supplied", "Free", "Scheme orders", "Claims", "Packs returned"]
+          .map((h, i) => el("th", i > 1 ? { class: "num" } : {}, h)))),
+        el("tbody", {}, (r.summary || []).map((row) => el("tr", {},
+          el("td", { "data-label": "SKU", class: "code" },
+            el("button", { type: "button", class: "linklike", title: `Show ${row.sku_code}`,
+              onclick: () => showSales(stockist, row.sku_code) }, row.sku_code)),
+          el("td", { "data-label": "Product", class: "wide" }, row.product_description || "—"),
+          el("td", { "data-label": "Order lines", class: "num" }, n(row.order_lines)),
+          el("td", { "data-label": "Supplied", class: "num" }, n(row.supplied)),
+          el("td", { "data-label": "Free", class: "num" }, n(row.free)),
+          el("td", { "data-label": "Scheme orders", class: "num" }, n(row.scheme_orders)),
+          el("td", { "data-label": "Claims", class: "num" }, n(row.claims)),
+          el("td", { "data-label": "Packs returned", class: "num" }, n(row.packs_returned)))))))));
+}
+
+// A: one row per month, then the totals.
+function renderHistory(h) {
+  const cells = (m, label) => [
+    el("td", { "data-label": "Month" }, label),
+    el("td", { "data-label": "Lines", class: "num" }, n(m.order_lines)),
+    el("td", { "data-label": "Ordered", class: "num" }, n(m.ordered)),
+    el("td", { "data-label": "Paid", class: "num" }, n(m.paid)),
+    el("td", { "data-label": "Free", class: "num" }, n(m.free)),
+    el("td", { "data-label": "Supplied", class: "num" }, n(m.supplied)),
+    el("td", { "data-label": "Cut", class: "num" }, n(m.cut)),
+    el("td", { "data-label": "Value (paid x PTS)", class: "num" }, m.value_inr == null ? "—" : inr.format(m.value_inr)),
+    el("td", { "data-label": "Scheme" }, (m.scheme_codes || []).join(", ") || "—"),
+  ];
+  resultBox.append(section("A  Order history",
+    el("div", { class: "table-wrap scroll" },
+      el("table", { class: "stack compact" },
+        el("thead", {}, el("tr", {}, ["Month", "Lines", "Ordered", "Paid", "Free", "Supplied", "Cut", "Value (paid x PTS)", "Scheme"]
+          .map((x, i) => el("th", i > 0 && i < 8 ? { class: "num" } : {}, x)))),
+        el("tbody", {},
+          h.months.map((m) => el("tr", {}, cells(m, monthName(m.month)))),
+          el("tr", { class: "total" }, cells(h.total, "Total"))))),
+    el("p", { class: "cite" }, h.basis)));
+}
+
+// B: one card per scheme order, its four checks; the MOQ shows its three months.
+function renderSchemes(list) {
+  const months = (c) => (c.months || []).length
+    ? el("p", { class: "months" },
+        c.months.map((m) => `${monthName(m.month)}: ${n(m.packs)}`).join(" · ") +
+        (c.moq != null ? ` → average ${c.average} → MOQ ${c.moq}` : ""))
+    : null;
+  resultBox.append(section("B  Scheme orders",
+    list.length
+      ? list.map((s) => el("article", { class: "scheme" },
+          el("div", { class: "scheme-head" }, el("b", {}, s.scheme_code),
+            el("span", { class: "cite" }, `circular ${s.circular || "—"} · ${s.dates.join(", ")}`)),
+          el("p", { class: "scheme-text" }, s.text),
+          (s.notes || []).map((x) => el("div", { class: "ask" }, x)),
+          el("ul", { class: "checks" }, s.checks.map((c) =>
+            checkItem(c, SALES_CHECK_LABEL, c.name === "moq" ? months(c) : null)))))
+      : el("p", { class: "cite" }, "No scheme orders in the period.")));
+}
+
+// C: what came back, and how much of each returned batch was received on scheme.
+function renderReturns(ret, batch) {
+  const claims = ret.claims || [];
+  resultBox.append(section("C  Returns",
+    batch ? el("div", { class: "register" },
+      el("b", {}, `Batch ${batch.batch_no}`),
+      el("p", {}, batch.invoiced.invoices_text),
+      el("p", {}, batch.invoiced.text)) : null,
+    el("p", { class: "scheme-text" }, ret.text),
+    claims.length ? el("div", { class: "table-wrap" },
+      el("table", { class: "stack compact" },
+        el("thead", {}, el("tr", {}, ["Claim", "Date", "Type", "Batch", "Qty", "Status", "Credit note", "Claimed", "Credited"]
+          .map((x, i) => el("th", [4, 7, 8].includes(i) ? { class: "num" } : {}, x)))),
+        el("tbody", {}, claims.map((c) => el("tr", {},
+          el("td", { "data-label": "Claim", class: "code" }, withClaimLinks(c.claim_no)),
+          el("td", { "data-label": "Date", class: "code" }, c.claim_date || "—"),
+          el("td", { "data-label": "Type" }, c.claim_type || "—"),
+          el("td", { "data-label": "Batch", class: "code" }, c.batch_no || "—"),
+          el("td", { "data-label": "Qty", class: "num" }, n(c.qty_claimed)),
+          el("td", { "data-label": "Status" }, c.status || "—"),
+          el("td", { "data-label": "Credit note" }, c.credit_note_no ? `${c.credit_note_no} (${c.credit_note_date})` : "—"),
+          el("td", { "data-label": "Claimed", class: "num" }, c.claim_value_inr == null ? "—" : inr.format(c.claim_value_inr)),
+          el("td", { "data-label": "Credited", class: "num" }, c.credit_value_inr == null ? "—" : inr.format(c.credit_value_inr)))))))
+      : null,
+    (ret.batches || []).length ? el("h3", {}, "Received on scheme, per returned batch") : null,
+    (ret.batches || []).length ? el("ul", { class: "notes" }, ret.batches.map((x) =>
+      el("li", {}, el("b", {}, x.batch_no || "No batch"),
+        ` · ${n(x.packs_returned)} packs returned on ${x.claims.length} claim${x.claims.length === 1 ? "" : "s"}. `,
+        x.text, x.invoices_text && x.invoices_text !== x.text ? el("div", { class: "cite" }, x.invoices_text) : null)))
+      : null,
+    el("p", { class: "cite" }, "The share received on scheme is a fact from the invoices; it does not say why goods came back.")));
 }

@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <title>Sankalp Claims Desk</title>
+    <title>Sankalp Pilot</title>
     <link rel="stylesheet" href="/public/style.css" />
   </head>
   <body>
@@ -11,13 +11,16 @@
       <div class="top-inner">
         <span class="brand">Sankalp pilot</span>
         <nav class="tabs" role="tablist" aria-label="Flows">
-          <button class="tab is-active" role="tab" aria-selected="true" type="button">Claims</button>
+          <button class="tab is-active" id="tab-claims" role="tab" aria-selected="true"
+            aria-controls="panel-claims" type="button">Claims</button>
+          <button class="tab" id="tab-sales" role="tab" aria-selected="false"
+            aria-controls="panel-sales" type="button">Stockist sales</button>
         </nav>
       </div>
     </header>
 
     <main class="container">
-      <section class="card" aria-labelledby="claims-title">
+      <section class="card" id="panel-claims" role="tabpanel" aria-labelledby="claims-title">
         <h1 id="claims-title">Claim check</h1>
         <p class="lede">
           Checks a claim before a credit note is raised. The tool recommends and cites the rule;
@@ -43,6 +46,30 @@
           <div class="actions">
             <button type="submit" id="check-btn" class="btn btn-primary">Check claim</button>
             <button type="button" id="pending-btn" class="btn btn-secondary">Check pending claims</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" id="panel-sales" role="tabpanel" aria-labelledby="sales-title" hidden>
+        <h1 id="sales-title">Stockist sales</h1>
+        <p class="lede">
+          A stockist's orders, quarter-end scheme orders and returns, from the data and the policy
+          only. It reads and checks; it never places or changes an order.
+        </p>
+
+        <form id="sales-form" novalidate>
+          <div class="pair">
+            <div class="field">
+              <label for="sales-stockist">Stockist code <span class="hint">required</span></label>
+              <input id="sales-stockist" autocomplete="off" spellcheck="false" placeholder="STK0007" />
+            </div>
+            <div class="field">
+              <label for="sales-item">Batch or SKU <span class="hint">optional; none lists every SKU</span></label>
+              <input id="sales-item" autocomplete="off" spellcheck="false" placeholder="PFL1301 or B2430142" />
+            </div>
+          </div>
+          <div class="actions">
+            <button type="submit" id="sales-btn" class="btn btn-primary">Show sales</button>
           </div>
         </form>
       </section>

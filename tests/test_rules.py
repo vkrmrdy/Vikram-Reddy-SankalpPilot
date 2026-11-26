@@ -21,6 +21,9 @@ def test_config_values_and_sources():
     assert cfg.EXPIRED_DAYS_AFTER.value == 90 and cfg.EXPIRED_DAYS_AFTER.page == 3
     assert cfg.TRANSIT_CLAIM_DAYS.value == 7 and cfg.TRANSIT_CLAIM_DAYS.section == "§5.2"
     assert cfg.CREDIT_NOTE_DAYS.value == 30 and cfg.CREDIT_NOTE_DAYS.cite() == "CO-POL-014 v4.2 §5.6, p.4"
+    assert cfg.DUPLICATE_CLAIM_CHECK.cite() == "CO-POL-014 v4.2 §5.6, p.4"
+    assert cfg.NO_CREDIT_TO_OTHER_PARTY.cite() == "CO-POL-014 v4.2 §8.3, p.4"
+    assert "other than the stockist to whom the goods are invoiced" in cfg.NO_CREDIT_TO_OTHER_PARTY.text
 
 
 # --- 1 window -------------------------------------------------------------- #
@@ -46,6 +49,14 @@ def test_window_near_expiry(ref, outcome):
 ])
 def test_window_expired(ref, outcome):
     assert check_window("Expired", ref, EXP, None).outcome == outcome
+
+
+@pytest.mark.parametrize("ctype", ["Expired", "Near expiry"])
+def test_window_hard_limit_sentence_only_beyond_90_days(ctype):
+    # §5.2: more than 90 days after expiry is not accepted under any circumstances
+    assert "under any circumstances" not in check_window(ctype, EXP + D(90), EXP, None).reason
+    r = check_window(ctype, EXP + D(91), EXP, None)
+    assert r.outcome == FAIL and "not accepted under any circumstances" in r.reason
 
 
 @pytest.mark.parametrize("ctype", ["Breakage in transit", "Short supply"])
@@ -114,58 +125,62 @@ def test_invoice_pass_with_evidence():
 # --- 3 quantity ------------------------------------------------------------ #
 
 def test_quantity_equal_passes():
-    assert check_quantity(242, 541, 783).outcome == PASS
+    assert check_quantity(783, 783).outcome == PASS
 
 
 def test_quantity_one_over_fails():
-    r = check_quantity(243, 541, 783)
+    r = check_quantity(784, 783)
     assert r.outcome == FAIL and "over by 1" in r.reason
 
 
-def test_quantity_reason_shows_sum():
-    r = check_quantity(242, 541, 4516)
-    assert r.outcome == PASS and "earlier 541 + this 242 = 783 vs invoiced 4,516" in r.reason
+def test_quantity_is_this_claim_only():
+    # §5.5: this claim's quantity vs packs invoiced; earlier claims are not added
+    r = check_quantity(242, 4516)
+    assert r.outcome == PASS and r.reason == "Claimed 242 vs invoiced 4,516 incl. free."
     assert r.clause == "§5.5" and r.page == 3
 
 
 def test_quantity_c4_over_by_two():
-    r = check_quantity(6594, 0, 6592)
+    r = check_quantity(6594, 6592)
     assert r.outcome == FAIL and "6,594" in r.reason and "6,592" in r.reason and "over by 2" in r.reason
 
 
 def test_quantity_unknown_packs():
-    assert check_quantity(10, 0, None).outcome == UNKNOWN
+    assert check_quantity(10, None).outcome == UNKNOWN
 
 
 def test_quantity_zero_invoiced_fails():
-    assert check_quantity(1, 0, 0).outcome == FAIL
+    assert check_quantity(1, 0).outcome == FAIL
 
 
 # --- 4 earlier claim ------------------------------------------------------- #
 
-C1120 = {"claim_no": "CLM-2603-01120", "claim_date": date(2026, 3, 10), "qty_claimed": 299,
-         "claim_type": "Near expiry", "evidence": ["expiry_claims.csv:1"]}
+C1120 = {"claim_no": "CLM-2603-01120", "claim_date": date(2026, 3, 31), "qty_claimed": 299,
+         "claim_type": "Near expiry", "status": "Credited", "evidence": ["expiry_claims.csv:1"]}
 C1463 = {"claim_no": "CLM-2604-01463", "claim_date": date(2026, 4, 7), "qty_claimed": 242,
-         "claim_type": "Expired", "evidence": ["expiry_claims.csv:2"]}
+         "claim_type": "Expired", "status": "Credited", "evidence": ["expiry_claims.csv:2"]}
 
 
 def test_earlier_none_passes():
     r = check_earlier([], 242)
-    assert r.outcome == PASS and r.clause == "Sch. 2 §2.6" and r.doc == "SC-AGR-CF-003"
+    assert r.outcome == PASS and r.clause == "§5.6" and r.page == 4 and r.doc == "CO-POL-014 v4.2"
 
 
-def test_earlier_exact_repeat_links_original_and_first():
-    r = check_earlier([C1463, C1120], 242)  # order given does not matter
-    assert r.outcome == FAIL and r.link == "CLM-2604-01463"
-    assert "Exact repeat of CLM-2604-01463" in r.reason and "CLM-2603-01120" in r.reason
-    assert r.evidence == ["expiry_claims.csv:1", "expiry_claims.csv:2"]
-
-
-def test_earlier_different_qty_links_first():
+def test_earlier_one_claim_needs_person():
     r = check_earlier([C1120], 242)
-    assert r.outcome == FAIL and r.link == "CLM-2603-01120"
-    assert r.reason.startswith("Earlier claim exists; first = CLM-2603-01120")
-    assert "299 packs" in r.reason
+    assert r.outcome == NEEDS_PERSON and r.link == "CLM-2603-01120"
+    assert r.reason.startswith("Earlier claims on this stockist and batch: "
+                               "CLM-2603-01120 (2026-03-31, 299 packs, Credited).")
+    assert "policy does not cover this; a person decides" in r.reason
+    assert "same quantity" not in r.reason and "repeat" not in r.reason.lower()
+
+
+def test_earlier_lists_every_claim_and_states_same_quantity():
+    r = check_earlier([C1463, C1120], 242)  # order given does not matter
+    assert r.outcome == NEEDS_PERSON and r.link == "CLM-2604-01463"  # the same-quantity claim
+    assert ("CLM-2603-01120 (2026-03-31, 299 packs, Credited); CLM-2604-01463 (2026-04-07, "
+            "242 packs, Credited; same quantity as this claim)") in r.reason
+    assert r.evidence == ["expiry_claims.csv:1", "expiry_claims.csv:2"]
 
 
 def test_is_earlier_date_then_claim_no():
@@ -180,28 +195,23 @@ def test_is_earlier_date_then_claim_no():
 # --- 5 no-invoice rule ----------------------------------------------------- #
 
 def test_no_invoice_c3_reason():
-    r = no_invoice_rule(4209, 790)
+    r = no_invoice_rule(4209)
     assert r.outcome == NEEDS_PERSON
-    assert r.reason.startswith("Batch was sold to this stockist (4,209 packs) and 790 is within it")
-    assert "'Approved.' is not enough" in r.reason
+    assert r.reason.startswith("Batch was invoiced to this stockist: 4,209 packs incl. free.")
+    assert "written approval from the Area Manager; the data holds no approvals" in r.reason
+    assert "naming the claim" not in r.reason and "Approved." not in r.reason
     assert r.clause.startswith("§5.4") and r.page == 3
 
 
-def test_no_invoice_qty_above():
-    r = no_invoice_rule(100, 101)
-    assert r.outcome == NEEDS_PERSON and "101 is above it" in r.reason
-
-
-def test_no_invoice_not_sold():
+def test_no_invoice_not_invoiced():
     for packs in (0, None):
-        r = no_invoice_rule(packs, 5)
+        r = no_invoice_rule(packs)
         assert r.outcome == NEEDS_PERSON and "not invoiced to this stockist" in r.reason
 
 
-def test_no_invoice_passes_only_with_all_three():
-    assert no_invoice_rule(100, 100, True).outcome == PASS
-    assert no_invoice_rule(100, 101, True).outcome == NEEDS_PERSON
-    assert no_invoice_rule(0, 1, True).outcome == NEEDS_PERSON
+def test_no_invoice_is_always_needs_person():
+    # §5.4 needs a written Area Manager approval; the data holds none
+    assert {no_invoice_rule(n).outcome for n in (None, 0, 1, 10_000)} == {NEEDS_PERSON}
 
 
 # --- 6 credit-note age ----------------------------------------------------- #
@@ -314,7 +324,8 @@ AS_OF = date(2026, 9, 30)
 def test_compare_same_qty_credited_not_eligible():
     r = compare_with_register(206, REG, AS_OF)
     assert r["status"] == NOT_ELIGIBLE and r["code"] == "already_credited"
-    assert "Already credited on CN/S02/2609/84578 dated 2026-09-05" in r["reason"]
+    assert r["reason"] == ("Already credited on CN/S02/2609/84578 dated 2026-09-05 "
+                           "(claim CLM-2607-02943, 206 packs).")
 
 
 @pytest.mark.parametrize("claimed, days, word", [
@@ -333,11 +344,13 @@ def test_compare_different_qty_needs_person():
     r = compare_with_register(79, {**REG, "qty_claimed": 76}, AS_OF)
     assert r["status"] == NEEDS_PERSON and r["code"] == "quantity_differs"
     assert "for 76 packs (Credited); this message says 79" in r["reason"]
+    assert "policy does not cover this" in r["reason"]
 
 
 def test_compare_same_qty_rejected_needs_person():
     r = compare_with_register(206, {**REG, "status": "Rejected"}, AS_OF)
     assert r["status"] == NEEDS_PERSON and r["code"] == "rejected_before"
+    assert "policy does not cover this" in r["reason"]
 
 
 def test_fmt_inr():

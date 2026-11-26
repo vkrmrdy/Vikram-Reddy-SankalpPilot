@@ -9,11 +9,12 @@ TASK: CLASSIFY. Read the message below from a stockist or a colleague. Decide wh
 choosing exactly one intent from: CLAIM, ORDER_ELIGIBILITY, STOCKIST_SALES, OTHER.
 - CLAIM: one claim: submitting or resending an expiry, breakage or short-supply claim, or
   asking about an existing claim or credit note ("status of CLM-...", "what happened to our
-  claim", "credit note?").
+  claim", "credit note?"). A claim number on its own asks to check that claim.
 - ORDER_ELIGIBILITY: whether a new order can be supplied, and from which batch; a stock, batch
   or supply question.
 - STOCKIST_SALES: a request for a stockist's sales, orders, scheme orders or returns (a report
-  over the stockist's history, not one claim and not a new order).
+  over the stockist's history, not one claim and not a new order). A stockist code on its own
+  asks for that stockist's sales report.
 - OTHER: anything else (MRP query, transit complaint, a question about an upcoming scheme,
   payment, ...).
 Set confidence to high, medium or low, and give the reason in one sentence. If the message

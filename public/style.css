@@ -67,17 +67,7 @@ body {
   min-height: 52px;
 }
 .brand { font-weight: 700; letter-spacing: 0.01em; }
-.tabs { display: flex; gap: 4px; }
-.tab {
-  font: inherit;
-  border: 0;
-  background: none;
-  color: var(--muted);
-  padding: 14px 10px;
-  border-bottom: 3px solid transparent;
-  cursor: pointer;
-}
-.tab.is-active { color: var(--text); border-bottom-color: var(--accent); font-weight: 600; }
+.top-note { color: var(--muted); font-size: 0.9rem; }
 
 /* --- layout --------------------------------------------------------------- */
 .container {
@@ -318,3 +308,23 @@ td .mini-badge { display: inline-block; }
 .rules { border-top: 1px solid var(--border); padding-top: 10px; }
 .rules > summary { cursor: pointer; font-weight: 700; margin-bottom: 10px; overflow-wrap: anywhere; }
 .rule-items { margin: 4px 0; padding-left: 18px; font-size: 0.88rem; overflow-wrap: anywhere; }
+
+/* --- one screen: examples, more options, what the request was understood as ---- */
+.examples { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.chip {
+  font: inherit; font-size: 0.85rem; cursor: pointer;
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--accent);
+  border-radius: 999px; padding: 4px 10px; overflow-wrap: anywhere; text-align: left;
+}
+.chip:disabled { opacity: 0.55; cursor: progress; }
+.more > summary { cursor: pointer; color: var(--muted); font-size: 0.92rem; margin-bottom: 8px; }
+.intent {
+  display: flex; flex-wrap: wrap; align-items: baseline; gap: 4px 10px;
+  background: var(--surface); border: 1px solid var(--border); border-left: 6px solid var(--accent);
+  border-radius: var(--radius); padding: 10px 14px;
+}
+.intent-label { color: var(--muted); font-size: 0.85rem; }
+.intent-name { font-weight: 700; }
+.intent-STOCKIST_SALES { border-left-color: var(--pass); }
+.intent-ORDER_ELIGIBILITY, .intent-OTHER { border-left-color: var(--none); }
+.intent .cite { flex-basis: 100%; overflow-wrap: anywhere; }

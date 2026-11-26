@@ -185,7 +185,9 @@ def _load_email(email_id: str, entered: str | None) -> dict:
 
 
 def check_input(state: ClaimState) -> dict:
-    """Trim; reject empty, too short or too long; a bare claim number needs no model."""
+    """Trim; reject empty, too short or too long. Everything typed goes to the model, which
+    reads what is being asked; an email ID is only looked up so the model reads that email.
+    The structured {claim_no} input (API, pending-claims batch) is the one route without it."""
     req = state["request"]
     entered = normalise_stockist(req.get("stockist_code"))
     if req.get("claim_no"):
@@ -200,11 +202,7 @@ def check_input(state: ClaimState) -> dict:
     if out.get("status"):
         return out
     text = out["message"].strip()
-    # A bare id is shorter than INPUT_MIN_CHARS, so it is recognised first.
-    if CLAIM_ID.fullmatch(text.upper()):
-        return {**out, "intake": {"how": "code: claim number given", "intent": "CLAIM"},
-                "entities": {"claim_nos": [text.upper()]}}
-    if EMAIL_ID.fullmatch(text.upper()):
+    if EMAIL_ID.fullmatch(text.upper()):  # an email ID: the model reads that email's text
         out = _load_email(text.upper(), entered)
         if out.get("status"):
             return out
@@ -872,8 +870,9 @@ def _append_audit(record: dict) -> list[str]:
 def _route_after_input(state: ClaimState) -> str:
     if state.get("status"):
         return "decide"
-    if (state.get("intake") or {}).get("how", "").startswith("code"):
-        return "identify_claim"  # a bare claim number: no model needed
+    intake = state.get("intake") or {}
+    if intake.get("how", "").startswith("code"):
+        return INTENT_ROUTES[intake["intent"]]  # the structured {claim_no} input: no model
     return "classify_request"
 
 
@@ -1406,7 +1405,7 @@ def run_stockist_sales(request: dict) -> dict:
     final = stockist_sales_graph.invoke({"request": {
         "stockist_codes": one("stockist_code"), "batch_nos": one("batch_no"),
         "sku_codes": one("sku_code"), "start": request.get("start"), "end": request.get("end"),
-        "intake": {"how": "code: codes given"}}})
+        "intake": {"how": "code: codes given", "intent": "STOCKIST_SALES"}}})
     resp = final["response"]
     resp["usage"]["run_seconds"] = round(time.perf_counter() - started, 3)
     return resp

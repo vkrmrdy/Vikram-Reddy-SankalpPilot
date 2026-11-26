@@ -35,6 +35,14 @@ checks/             check_set.csv and run_checks.py
 How a request flows: `app.py` -> `graph.handle_ask` -> `graph.run_claim_check` (the graph)
 -> nodes in `graph.py` -> `tools` (data) and `rules` (checks) -> response.
 
+## Screen
+
+One screen for claims and stockist sales. Type a claim number, an email ID, a stockist code or
+a question, or paste an email. Everything typed or clicked goes to the model, which reads what is
+being asked (CLAIM, STOCKIST_SALES, ORDER_ELIGIBILITY or OTHER); code then checks it against the
+data and the policy. Each result starts with "Understood as ..." with the model's confidence and
+reason. "Check pending claims" runs every pending claim by claim number (no model).
+
 ## API: POST /api/ask
 
 ```json
@@ -69,8 +77,8 @@ stockist (§8.3), the stock norm (§4.5, cannot be checked) and the quarterly 3%
 approval above it (§4.4, §4.3; the approval is not in the data). Each rule shows met, broken or
 cannot be checked, with its clause, page and the orders that break it.
 
-Every input is checked (15 to 5,000 characters), then classified by the model (CLAIM,
-ORDER_ELIGIBILITY, STOCKIST_SALES, OTHER), then routed; a bare claim number or email ID needs no model.
+Every input is checked (7 to 5,000 characters), then classified by the model (CLAIM,
+ORDER_ELIGIBILITY, STOCKIST_SALES, OTHER), then routed; IDs typed alone go to the model too.
 A claim is identified (claim number; stockist + batch; invoice + batch) before its
 eligibility is checked. An email's received date is never the claim date: a claim not yet in
 the register gets the deadline for the goods to reach the C&F instead of a window verdict.

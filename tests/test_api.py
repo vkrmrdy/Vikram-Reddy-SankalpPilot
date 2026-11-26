@@ -311,15 +311,15 @@ def test_check_input_rejects_by_length(monkeypatch, message, code):
 
 
 def test_length_limits_come_from_config():
-    assert (config.INPUT_MIN_CHARS, config.INPUT_MAX_CHARS) == (15, 5000)
+    assert (config.INPUT_MIN_CHARS, config.INPUT_MAX_CHARS) == (7, 5000)
     ok = run_claim_check({"message": "x" * 5000})  # at the limit: classified, not rejected
     assert ok["status"] != "REJECTED"
 
 
-def test_bare_claim_number_needs_no_model(monkeypatch):
-    monkeypatch.setattr(llm, "classify_request", lambda *a, **k: pytest.fail("model called"))
+def test_a_claim_number_typed_alone_goes_to_the_model():
     r = run_claim_check({"message": "  clm-2604-01043  "})
-    assert r["status"] == "PASS" and r["intake"]["how"] == "code: claim number given"
+    assert r["status"] == "PASS" and r["intake"]["how"] == "model"
+    assert r["intake"]["intent"] == "CLAIM" and r["usage"]["calls"][0]["call"] == "classify_request"
 
 
 def test_bare_email_id_loads_the_email():
@@ -473,7 +473,9 @@ RECORDED_TEXTS = {"I23": "can STK0061 get 2000 of PFL1404?",
                   "S1": "sales report for STK0007", "S2": "show sales for STK0007 Montelukast",
                   "S3": "order summary for STK0007 PFL1301",
                   "S4": "sales report for STK0007 batch B2430142",
-                  "R1": "check claim CLM-2604-01043"}
+                  "R1": "check claim CLM-2604-01043",
+                  "B1": "CLM-2604-04038", "B2": "clm-2604-01463", "B3": "STK0007",
+                  "B4": "clm-2604-01043", "B5": "CLM-2606-01574"}
 
 
 # --- schema and prompts ----------------------------------------------------- #
@@ -672,9 +674,10 @@ def test_health():
     assert r.status_code == 200 and r.json() == {"ok": True}
 
 
-def test_index_serves_the_claims_tab():
+def test_index_serves_one_screen_for_claims_and_sales():
     r = client.get("/")
-    assert r.status_code == 200 and "Claim check" in r.text and "Check pending claims" in r.text
+    assert r.status_code == 200 and 'id="ask-form"' in r.text and "Check pending claims" in r.text
+    assert "Claims and stockist sales" in r.text and 'role="tablist"' not in r.text  # no tabs
     assert client.get("/public/app.js").status_code == 200
     assert client.get("/public/style.css").status_code == 200
 

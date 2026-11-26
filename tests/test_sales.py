@@ -881,3 +881,48 @@ def test_stockist_search_checks_every_scheme_rule():  # T18
     assert e["rules_summary"] in r["recommendation"]
     clauses = {x["clause"] for x in r["evidence"] if "clause" in x}
     assert {"§2.4", "§4.1", "§4.4", "§4.5", "§4.6", "§8.3", "Annexure B"} <= clauses
+
+
+# =========================================================================== #
+# One screen: everything typed goes to the model, which reads what is being asked
+# =========================================================================== #
+
+@pytest.mark.parametrize("text, flow, intent", [
+    ("STK0007", "stockist_sales", "STOCKIST_SALES"),            # a stockist code alone
+    ("  STK0007  ", "stockist_sales", "STOCKIST_SALES"),
+    ("CLM-2604-04038", "claim_check", "CLAIM"),                 # a claim number alone
+    ("EML-017", "claim_check", "CLAIM"),                        # an email ID: the model reads it
+    ("order summary for STK0007 PFL1301", "stockist_sales", "STOCKIST_SALES"),
+])
+def test_everything_typed_is_read_by_the_model(text, flow, intent):
+    r = run_claim_check({"message": text})
+    assert r["flow"] == flow and r["intake"]["how"] == "model" and r["intake"]["intent"] == intent
+    assert r["usage"]["calls"][0]["call"] == "classify_request"
+
+
+def test_stockist_code_alone_gives_the_sku_list():
+    r = run_claim_check({"message": "STK0007"})
+    assert r["status"] == "REPORT" and r["mode"] == "summary" and len(r["summary"]) == 18
+
+
+def test_unknown_stockist_code_from_the_model_is_not_found(monkeypatch):
+    out = llm.RequestClassification(**{**llm.EMPTY_ENTITIES, "intent": "STOCKIST_SALES",
+                                       "confidence": "high", "reason": "test",
+                                       "stockist_codes": ["STK9999"]})
+    monkeypatch.setattr(llm, "classify_request", lambda message, usage=None: out)
+    r = run_claim_check({"message": "STK9999"})
+    assert r["flow"] == "stockist_sales" and r["status"] == "NOT_FOUND"
+
+
+def test_no_route_skips_the_model_for_typed_text():
+    from agent.graph import claim_check_graph
+    edges = {(e.source, e.target) for e in claim_check_graph.get_graph().edges}
+    assert ("check_input", "stockist_sales") not in edges          # no shortcut to sales
+    assert ("classify_request", "stockist_sales") in edges
+    assert ("check_input", "identify_claim") in edges              # only the structured {claim_no}
+
+
+@pytest.mark.parametrize("text", ["hello", "STK07"])
+def test_shorter_than_the_shortest_id_is_too_short(text):
+    r = run_claim_check({"message": text})
+    assert r["status"] == "REJECTED" and r["reason_codes"] == ["too_short"]

@@ -194,6 +194,20 @@ SCHEME_REGISTER: dict[str, Scheme] = {
     )
 }
 
+# stockist_sales names (SCHEME_SALES_BUILD_PLAN step 2). Aliases of the values above, so each
+# number is defined once and keeps its clause and page.
+SCHEME_MOQ_MULTIPLIER = SCHEME_MOQ_MULTIPLE      # 1.5 x average monthly purchase, Annex B p5
+SCHEME_MOQ_MONTHS = SCHEME_MOQ_LOOKBACK_MONTHS   # the previous 3 months, Annex B p5
+# SCHEME_VALID_FROM_DAY (the 22nd of the quarter's last month to month-end, Annex B p5) is above.
+# Annexure B terms "10 + n free" per scheme code: QS-FY25Q1-A and QS-FY25Q2-A (10, 1); every
+# other -A (10, 2); every -B (10, 1). And the SKU list of each circular.
+SCHEME_TERMS = {code: (SCHEME_PAID_PACKS, s.free_per_10) for code, s in SCHEME_REGISTER.items()}
+SCHEME_SKUS = {code: s.skus for code, s in SCHEME_REGISTER.items()}
+SCHEME_CAP_PCT = Policy(  # 3.0 %, §4.4 p2: portfolio level, shown in the quarter view only
+    SCHEME_CAP_PCT_OF_SALES.value * 100, "% of the quarter's primary sales value", "§4.4", 2,
+    SCHEME_CAP_PCT_OF_SALES.text,
+)
+
 # --------------------------------------------------------------------------- #
 # 5. Returns and claims
 # --------------------------------------------------------------------------- #
@@ -257,7 +271,7 @@ PHYSICAL_VERIFICATION_WORKING_DAYS = Policy(
 CREDIT_NOTE_DAYS = Policy(
     30, "days from receipt of claim", "§5.6", 4,
     "Approve and raise the credit note: 30 days from receipt of the claim. "
-    "Receipt = claim_date (client Neha).",
+    "Receipt = the claim_date in the register (the claim logged at the C&F).",
 )
 DUPLICATE_CLAIM_CHECK = Policy(
     True, "rule", "§5.6", 4,
@@ -297,7 +311,7 @@ PD_CLAIM_DAYS = Policy(
 MIN_RSL_AT_INVOICE = Policy(
     0.60, "fraction of total shelf life", "§7.1", 4,
     "Stock billed to a stockist must have RSL of at least 60% of total shelf life on the "
-    "invoice date.",
+    "invoice date. A stockist may refuse short-expiry stock below this level.",
 )
 MIN_DAYS_TO_EXPIRY_AT_DISPATCH = Policy(
     60, "days to expiry", "§7.1", 4,
@@ -306,6 +320,16 @@ MIN_DAYS_TO_EXPIRY_AT_DISPATCH = Policy(
 BLOCKED_STOCK_DAYS_TO_EXPIRY = Policy(
     60, "days to expiry", "§7.2", 4,
     "Stock at the CFA below 60 days to expiry moves to restricted (blocked) stock.",
+)
+
+# --------------------------------------------------------------------------- #
+# 8. Compliance
+# --------------------------------------------------------------------------- #
+
+NO_CREDIT_TO_OTHER_PARTY = Policy(
+    True, "rule", "§8.3", 4,
+    "No scheme, discount or credit note may be offered to any person other than the stockist "
+    "to whom the goods are invoiced.",
 )
 
 # =========================================================================== #
@@ -509,6 +533,13 @@ CNF_SELF_ASSESSMENT_Q1FY27 = _agr(
     "self-declared metrics", "Annexure, Q1 FY27 self-assessment", 4,
     "Agent quarterly self-assessment, Q1 FY27 (April to June 2026).",
 )
+
+# =========================================================================== #
+# Data period (Doc 1, Company and channel overview, §5 p.3: the extracts cover
+# "period 01-Apr-2024 to 30-Sep-2026")
+# =========================================================================== #
+
+DATA_START = date(2024, 4, 1)  # the first invoice in primary_sales
 
 # =========================================================================== #
 # Pilot settings (ours, not client policy; no page reference)

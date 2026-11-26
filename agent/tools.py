@@ -150,6 +150,74 @@ def claim_numbers(status: str | None = None) -> list[str]:
 
 
 # --------------------------------------------------------------------------- #
+# Stockist sales lookups (stockist_sales flow)
+# --------------------------------------------------------------------------- #
+
+def _day(ts) -> date | None:
+    return ts.date() if pd.notna(ts) else None
+
+
+def _int(x) -> int | None:
+    return int(x) if pd.notna(x) else None
+
+
+def _text(x) -> str | None:
+    return x if isinstance(x, str) and x else None
+
+
+@tool
+def stockist_order_lines(stockist_code: str, sku_code: str | None = None) -> list[dict]:
+    """Every order line of this stockist (invoice_no + sku_code, Doc 1 §5.4), optionally for
+    one SKU, oldest first: ordered (once per line), paid, free, scheme code, batches and the
+    source rows. [] if the stockist or SKU is unknown or bought nothing."""
+    df = data.order_lines(stockist=stockist_code, sku=sku_code)
+    if df is None or df.empty:
+        return []
+    df = df.sort_values(["invoice_date", "invoice_no", "sku_code"])
+    return [{"invoice_no": r["invoice_no"], "invoice_date": _day(r["invoice_date"]),
+             "sku_code": r["sku_code"], "ordered": _int(r["ordered_qty"]),
+             "paid": _int(r["invoiced_qty"]) or 0, "free": _int(r["free_qty"]) or 0,
+             "scheme_code": _text(r["scheme_code"]), "batches": list(r["batches"]),
+             "evidence": list(r["source_rows"])}
+            for _, r in df.iterrows()]
+
+
+@tool
+def stockist_batch_invoices(stockist_code: str, batch_no: str) -> list[dict]:
+    """Every invoice row of this batch to this stockist (primary_sales), oldest first: paid,
+    free and scheme code. The same rows as packs_invoiced. [] if never invoiced to them."""
+    ix = _by_stockist_batch()
+    pos = ix["moved_ix"].get(_key(stockist_code, batch_no))
+    if pos is None or len(pos) == 0:
+        return []
+    out = [{"invoice_no": r["invoice_no"], "invoice_date": _day(r["invoice_date"]),
+            "paid": _int(r["invoiced_qty"]) or 0, "free": _int(r["free_qty"]) or 0,
+            "scheme_code": _text(r["scheme_code"]), "evidence": [r["_ref"]]}
+           for _, r in ix["moved"].iloc[pos].iterrows()]
+    return sorted(out, key=lambda r: (r["invoice_date"] or date.min, r["invoice_no"]))
+
+
+@tool
+def stockist_claims(stockist_code: str, sku_code: str | None = None,
+                    batch_no: str | None = None) -> list[dict]:
+    """Every register claim by this stockist (expiry_claims, values at PTS), optionally for one
+    SKU or batch, oldest first: number, date, type, batch, quantity, status, credit note, value."""
+    df = data.claims(stockist=stockist_code, sku=sku_code, batch=batch_no)
+    if df is None or df.empty:
+        return []
+    out = [{"claim_no": r["claim_no"], "claim_date": _day(r["claim_date"]),
+            "claim_type": _text(r["claim_type"]), "sku_code": _text(r["sku_code"]),
+            "batch_no": _text(r["batch_no"]), "qty_claimed": _int(r["qty_claimed"]),
+            "status": _text(r["status"]), "credit_note_no": _text(r["credit_note_no"]),
+            "credit_note_date": _day(r["credit_note_date"]),
+            "claim_value_inr": float(r["claim_value_inr"]) if pd.notna(r["claim_value_inr"]) else None,
+            "credit_value_inr": float(r["credit_value_inr"]) if pd.notna(r["credit_value_inr"]) else None,
+            "evidence": [r["source_row"]]}
+           for _, r in df.iterrows()]
+    return sorted(out, key=lambda c: (c["claim_date"] or date.min, c["claim_no"]))
+
+
+# --------------------------------------------------------------------------- #
 
 def evidence_row(ref: str, values: dict | None = None) -> dict:
     """'primary_sales.csv:17483' -> {"source": "primary_sales.csv", "row": "17483", "values": {...}}"""

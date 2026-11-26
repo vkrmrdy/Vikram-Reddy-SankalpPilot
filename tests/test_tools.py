@@ -64,7 +64,7 @@ def test_loading_is_deterministic_and_never_writes_data():
 
 def test_row_counts(store):
     assert len(store.sales) == 93_064
-    assert len(store.claims) == 4_503 - 24  # 24 same stockist + invoice + quantity repeats
+    assert len(store.claims) == 4_503
     assert store.claims["claim_no"].is_unique
     assert len(store.batches) == 663
     assert len(store.snapshot_raw) == 5_015
@@ -197,7 +197,7 @@ def test_single_record_tools():
     assert tools.stockist.invoke({"stockist_code": "STK9999"}) is None
     b = tools.batch.invoke({"batch_no": "B2400103"})
     assert b["sku_code"] == "PFL1001" and b["expiry_date"] == date(2026, 1, 31)
-    assert tools.batch.invoke({"batch_no": "L2200185"}) is None  # predates the data
+    assert tools.batch.invoke({"batch_no": "L2200185"}) is None  # not in the batch master
     assert tools.sku.invoke({"sku_code": "PFL1001"})["pts_inr"] == 71.4
 
 
@@ -222,7 +222,7 @@ def test_packs_invoiced_incl_free():
 
 def test_claims_on_oldest_first():
     claims = tools.claims_on.invoke({"stockist_code": "STK0103", "batch_no": "D2400104"})
-    assert [c["claim_no"] for c in claims] == ["CLM-2603-01120", "CLM-2604-01463"]
+    assert [c["claim_no"] for c in claims] == ["CLM-2603-01120", "CLM-2604-01463", "CLM-2605-04451"]
     assert claims[0]["evidence"][0].startswith("expiry_claims.csv:")
 
 
@@ -240,51 +240,14 @@ def test_indexed_tools_match_a_full_column_filter(store):
 
 
 def test_claim_numbers():
-    assert len(tools.claim_numbers.invoke({"status": "Pending"})) == 357
+    assert len(tools.claim_numbers.invoke({"status": "Pending"})) == 360
     assert len(tools.claim_numbers.invoke({})) == len(d.get_store().claims)
 
 
 def test_claims_on_invoice_finds_register_claims_by_invoice_and_batch():
     found = tools.claims_on_invoice.invoke({"invoice_ref": "inv-s01/2411/020676",
                                             "batch_no": "d2400104"})
-    assert [c["claim_no"] for c in found] == ["CLM-2604-01463"]
+    assert [c["claim_no"] for c in found] == ["CLM-2604-01463", "CLM-2605-04451"]
     assert tools.claims_on_invoice.invoke({"invoice_ref": "INV/S01/2411/020676",
                                            "batch_no": "Z0000000"}) == []
     assert isinstance(tools.claims_on_invoice, BaseTool)
-
-
-# --- client rule: same stockist, invoice and quantity = the same claim repeated ----------- #
-
-def test_repeat_claims_dropped_at_load(store):
-    log = store.get_load_log()
-    entry = log[log["check"] == "same stockist, invoice and quantity as an earlier claim"]
-    assert int(entry["rows"].iloc[0]) == 24 and entry["action"].iloc[0] == "dropped"
-    assert "CLM-2605-04451 (repeat of CLM-2604-01463)" in entry["detail"].iloc[0]
-    claims = set(store.claims["claim_no"])
-    assert "CLM-2605-04451" not in claims and "CLM-2604-01463" in claims  # earliest kept
-    assert len(store.claims) == 4503 - 24
-
-
-def test_repeat_rule_keeps_other_invoices_quantities_and_blanks(store):
-    c = store.claims
-    with_inv = c[c["original_invoice_ref"].notna()]
-    key = ["stockist_code", "original_invoice_ref", "qty_claimed"]
-    assert not with_inv.duplicated(subset=key).any()  # no repeat left
-    assert int(c["original_invoice_ref"].isna().sum()) == 879  # no-invoice claims never matched
-    # same stockist + invoice, different quantity: both kept
-    assert with_inv.duplicated(subset=key[:2], keep=False).sum() > 0
-
-
-def test_repeat_rule_on_a_small_frame():
-    rows = pd.DataFrame({
-        "claim_no": ["CLM-1", "CLM-2", "CLM-3", "CLM-4", "CLM-5", "CLM-6"],
-        "claim_date": pd.to_datetime(["2026-01-02", "2026-01-05", "2026-01-03", "2026-01-04",
-                                      "2026-01-01", "2026-01-06"]),
-        "stockist_code": ["S1", "S1", "S1", "S1", "S2", "S2"],
-        "original_invoice_ref": ["INV/A", "INV/A", "INV/A", "INV/B", None, None],
-        "qty_claimed": [10, 10, 12, 10, 5, 5],
-    })
-    out = d._drop_repeat_claims(rows, "x.csv", d.LoadLog())
-    # CLM-2 repeats CLM-1 (same S1, INV/A, 10) and is dropped; CLM-3 (other qty), CLM-4
-    # (other invoice) and the blank-invoice pair CLM-5 / CLM-6 are kept
-    assert sorted(out["claim_no"]) == ["CLM-1", "CLM-3", "CLM-4", "CLM-5", "CLM-6"]

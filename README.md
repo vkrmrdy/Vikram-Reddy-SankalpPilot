@@ -90,6 +90,11 @@ Outcomes: `PASS`, `ELIGIBLE_IF_RECEIVED_BY`, `NOT_ELIGIBLE`, `ALREADY_SUBMITTED`
 pending claim and returns a summary. Bad request shapes get HTTP 400. The tool never logs or
 changes a claim; a person in Commercial Finance decides.
 
+When a claim needs a person and the stockist has other claims on the same batch, the result
+shows "Possible duplicate claims": every claim on that stockist + batch, earlier and later,
+with date, quantity, status and credit note (CO-POL-014 §5.6). It is shown for the person and
+changes no outcome. The pending batch tags those claims and counts them.
+
 ## claim_check audit log
 
 Every claim_check run appends one JSON line (input, fields, every check, decision,

@@ -92,6 +92,7 @@ Boundaries: exactly 60 days → not blocked; 60.00% → `OK`. Examples: B2640488
   2. **Invoice (§5.3 p3).** Reference exists in `primary_sales`, is for this stockist, and contains this batch. No reference → `UNKNOWN`, goes to the no-invoice rule.
   3. **Quantity (§5.5 p3).** This claim's quantity ≤ packs of that batch invoiced to that stockist across all invoices, including free. Earlier claims are not added.
   4. **Earlier claim (§5.6 p4, "Check for an earlier claim on the same stockist and batch").** None → pass. Any earlier claim → `NEEDS_PERSON`, listing each one (claim number, date, quantity, status) and stating "same quantity as this claim" where it holds. The policy does not say what follows ("policy does not cover this"), so there is no "recommend reject" for this check.
+  - **Possible duplicate claims (shown, never decided):** when the outcome is `NEEDS_PERSON` and the register holds more than one claim on the same stockist + batch (a claim not yet logged counts as one more), the response carries `possible_duplicates` (`rules.possible_duplicates`). It lists **every** claim on the pair, earlier and later, oldest first, with date, quantity, status and credit note; marks this claim and any with the same quantity; and cites §5.6 p4, which does not say when two claims are the same goods. It changes no outcome, reason code or recommendation. The screen shows it in the decision window, and the pending batch tags each such claim and counts them.
   - **No invoice reference (§5.4 p3):** the C&F may verify against the stockist's purchase ledger for that batch, with written approval from the Area Manager. The data holds no approvals → `NEEDS_PERSON`; the hint says whether the batch was invoiced to this stockist and how many packs.
   - **Decision.** All four pass → `PASS`. Otherwise `NEEDS_PERSON`, listing each failing or unknown check with its clause. "Recommend reject: <rule>, <clause>" only where the policy itself rejects: a window FAIL (§5.2 "a claim received outside its window is rejected") or a quantity FAIL (§5.5 "must not exceed"). The person decides. Draft replies only; never send.
   - **Batch not in `batch_master`** (e.g. L2200185) → `NEEDS_PERSON`, "batch not in the batch master; it cannot be checked". Never take the expiry from `expiry_date_as_claimed`.
@@ -124,6 +125,8 @@ Full detail and 24 test cases: INTAKE_AND_ROUTING_PROMPT.md.
                 {"source": "CO-POL-014", "clause": "§7.1", "page": 4} ],
   "explanation": "<model text, may only restate facts above>" }
 ```
+
+A claim_check response also carries `possible_duplicates`: `null`, or for `NEEDS_PERSON` with 2+ claims on the stockist + batch, `{label, heading, text, count, stockist_code, batch_no, source, claims: [{claim_no, claim_date, qty_claimed, status, credit_note_no, this_claim, same_qty, evidence}]}`. The pending batch adds `possible_duplicate` (the label) to each claim and a `possible_duplicates` count with INR.
 
 ## 8. How to work (one slice per turn)
 

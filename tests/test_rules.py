@@ -8,7 +8,7 @@ import config as cfg
 from agent.rules import (
     FAIL, NEEDS_PERSON, PASS, UNKNOWN,
     check_earlier, check_invoice, check_quantity, check_window,
-    credit_note_age, fmt_int, is_earlier, no_invoice_rule,
+    credit_note_age, fmt_int, is_earlier, no_invoice_rule, possible_duplicates,
 )
 
 EXP = date(2026, 1, 31)
@@ -181,6 +181,52 @@ def test_earlier_lists_every_claim_and_states_same_quantity():
     assert ("CLM-2603-01120 (2026-03-31, 299 packs, Credited); CLM-2604-01463 (2026-04-07, "
             "242 packs, Credited; same quantity as this claim)") in r.reason
     assert r.evidence == ["expiry_claims.csv:1", "expiry_claims.csv:2"]
+
+
+# --- possible duplicate claims (shown for NEEDS_PERSON) ------------------------ #
+
+C4451 = {"claim_no": "CLM-2605-04451", "claim_date": date(2026, 5, 20), "qty_claimed": 242,
+         "status": "Rejected", "evidence": ["expiry_claims.csv:3"]}
+
+
+def test_possible_duplicates_none_when_this_is_the_only_claim():
+    assert possible_duplicates("STK0103", "D2400104", [C4451], "CLM-2605-04451", 242) is None
+    assert possible_duplicates("STK0103", "D2400104", [], None, 242) is None  # new, none logged
+
+
+def test_possible_duplicates_lists_earlier_and_later_claims():
+    # this claim is the middle one: the claim after it is listed too, not only earlier ones
+    d = possible_duplicates("STK0103", "D2400104", [C4451, C1120, {**C1463, "credit_note_no": "CN/1"}],
+                            "CLM-2604-01463", 242)
+    assert d["count"] == 3 and d["label"] == "Possible duplicate: 3 claims on STK0103 / D2400104"
+    assert d["heading"] == "Possible duplicate claims: STK0103 has 3 claims on batch D2400104."
+    assert [c["claim_no"] for c in d["claims"]] == ["CLM-2603-01120", "CLM-2604-01463",
+                                                    "CLM-2605-04451"]  # oldest first
+    assert [c["this_claim"] for c in d["claims"]] == [False, True, False]
+    assert [c["same_qty"] for c in d["claims"]] == [False, False, True]
+    assert ("CLM-2603-01120 (2026-03-31, 299 packs, Credited); CLM-2604-01463 (this claim); "
+            "CLM-2605-04451 (2026-05-20, 242 packs, Rejected; same quantity as this claim)") in d["text"]
+
+
+def test_possible_duplicates_cite_section_5_6_and_decide_nothing():
+    d = possible_duplicates("STK0103", "D2400104", [C1120, C1463], "CLM-2604-01463", 242)
+    assert d["source"] == "CO-POL-014 v4.2 §5.6, p.4"
+    assert d["text"].endswith("does not say when two claims are the same goods: policy does not "
+                              "cover this; a person decides.")
+    assert "reject" not in d["text"].lower()
+
+
+def test_possible_duplicates_credit_note_shown():
+    d = possible_duplicates("STK0129", "H2400224",
+                            [{**C1120, "credit_note_no": "CN/S02/2603/36600"}, C1463], "CLM-2604-01463", 242)
+    assert "CLM-2603-01120 (2026-03-31, 299 packs, Credited on CN/S02/2603/36600)" in d["text"]
+
+
+def test_possible_duplicates_for_a_claim_not_yet_logged():
+    d = possible_duplicates("STK0103", "D2400104", [C1120], None, 299)
+    assert d["count"] == 2 and d["claims"][0]["same_qty"] and not d["claims"][0]["this_claim"]
+    assert d["heading"] == ("Possible duplicate claims: STK0103 already has 1 claim on batch "
+                            "D2400104; this message would be one more.")
 
 
 def test_is_earlier_date_then_claim_no():

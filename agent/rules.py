@@ -192,6 +192,53 @@ def check_earlier(earlier_claims: list[dict], qty_this: int) -> CheckResult:
                    p, ev, link=link["claim_no"])
 
 
+def possible_duplicates(stockist_code: str, batch_no: str, register_claims: list[dict],
+                        this_claim_no: str | None, qty_this: int | None) -> dict | None:
+    """Every register claim on this stockist + batch, earlier AND later, when there is more
+    than one claim (a claim not yet in the register counts as one more). Shown to the person
+    who decides; it changes no outcome. §5.6 p4 asks for the check but does not say when two
+    claims are the same goods. register_claims: tools.claims_on rows. None if this is the
+    only claim."""
+    others = [c for c in register_claims if c["claim_no"] != this_claim_no]
+    if not others:
+        return None
+    p = cfg.DUPLICATE_CLAIM_CHECK
+    count = len(others) + 1
+    claims, listed = [], []
+    for c in sorted(register_claims, key=lambda c: (c["claim_date"] or date.min, c["claim_no"])):
+        this = c["claim_no"] == this_claim_no
+        same = not this and qty_this is not None and c.get("qty_claimed") == qty_this
+        claims.append({"claim_no": c["claim_no"], "claim_date": c["claim_date"],
+                       "qty_claimed": c.get("qty_claimed"), "status": c.get("status"),
+                       "credit_note_no": c.get("credit_note_no"), "this_claim": this,
+                       "same_qty": same, "evidence": c.get("evidence", [])})
+        if this:
+            listed.append(f"{c['claim_no']} (this claim)")
+            continue
+        when = _d(c["claim_date"]) if c["claim_date"] else "date not known"
+        qty = (f"{fmt_int(c['qty_claimed'])} packs" if c.get("qty_claimed") is not None
+               else "quantity not known")
+        cn = f" on {c['credit_note_no']}" if c.get("credit_note_no") else ""
+        listed.append(f"{c['claim_no']} ({when}, {qty}, {c.get('status') or 'status not known'}"
+                      f"{cn}{'; same quantity as this claim' if same else ''})")
+    if this_claim_no:
+        heading = (f"Possible duplicate claims: {stockist_code} has {count} claims on batch "
+                   f"{batch_no}.")
+    else:
+        n = len(others)
+        heading = (f"Possible duplicate claims: {stockist_code} already has {n} "
+                   f"claim{'s' if n > 1 else ''} on batch {batch_no}; this message would be "
+                   "one more.")
+    return {
+        "label": f"Possible duplicate: {count} claims on {stockist_code} / {batch_no}",
+        "heading": heading,
+        "text": f"{heading} {'; '.join(listed)}. {p.cite()} asks for this check but does not "
+                f"say when two claims are the same goods: {POLICY_SILENT}; a person decides.",
+        "count": count, "stockist_code": stockist_code, "batch_no": batch_no,
+        "source": p.cite(), "claims": claims,
+    }
+
+
 def no_invoice_rule(packs_invoiced_to_stockist: int | None,
                     evidence: Iterable | None = None) -> CheckResult:
     """§5.4 p3: without the invoice, the C&F may verify the claim against the stockist's

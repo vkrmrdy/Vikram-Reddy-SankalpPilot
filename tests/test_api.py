@@ -163,6 +163,36 @@ def test_c6_earlier_claim_hold_not_reject():
     assert by_name(r)["quantity"]["reason"] == "Claimed 242 vs invoiced 4,516 incl. free."
 
 
+# --- possible duplicate claims: every claim on the stockist + batch (NEEDS_PERSON) - #
+
+def test_needs_person_shows_possible_duplicates():
+    r = run_claim_check({"claim_no": "CLM-2602-04491"})  # STK0129 / H2400224, 2 claims
+    d = r["possible_duplicates"]
+    assert r["status"] == "NEEDS_PERSON"
+    assert d["heading"] == "Possible duplicate claims: STK0129 has 2 claims on batch H2400224."
+    assert [(c["claim_no"], c["this_claim"], c["same_qty"]) for c in d["claims"]] == [
+        ("CLM-2512-02050", False, True), ("CLM-2602-04491", True, False)]
+    assert d["claims"][0]["credit_note_no"] == "CN/S02/2603/36600"
+    assert d["claims"][0]["claim_date"] == "2025-12-21" and d["claims"][0]["evidence"]
+
+
+def test_possible_duplicates_include_a_later_claim():
+    # C3: the other claim on STK0004 / G2400105 is LATER, so the earlier check cannot see it
+    r = run_claim_check({"claim_no": "CLM-2604-01610"})
+    assert r["status"] == "NEEDS_PERSON" and "earlier_claim" not in r["reason_codes"]
+    assert [c["claim_no"] for c in r["possible_duplicates"]["claims"]] == [
+        "CLM-2604-01610", "CLM-2605-04486"]
+
+
+def test_possible_duplicates_only_for_needs_person_and_change_no_outcome():
+    first = run_claim_check({"claim_no": "CLM-2512-02050"})  # the first of the two: PASS
+    assert first["status"] == "PASS" and first["possible_duplicates"] is None
+    alone = run_claim_check({"claim_no": "CLM-2407-03249"})  # NEEDS_PERSON, one claim only
+    assert alone["status"] == "NEEDS_PERSON" and alone["possible_duplicates"] is None
+    r = run_claim_check({"claim_no": "CLM-2602-04491"})
+    assert r["recommendation"] == "Recommend reject: outside the claim window, CO-POL-014 v4.2 §5.2, p.3."
+
+
 def test_c7_batch_not_in_master():
     r = run_claim_check({"claim_no": "CLM-2407-03249"})
     assert r["status"] == "NEEDS_PERSON" and r["lines"] == []
@@ -617,3 +647,7 @@ def test_pending_batch_summary():
     assert d["usage"]["model_calls"] == 0  # no draft replies in batch mode
     assert {"code", "label", "count", "inr"} <= set(d["by_reason"][0])
     assert d["credit_notes_overdue"]["limit_days"] == 30
+    dups = [c for c in d["claims"] if c["possible_duplicate"]]
+    assert d["possible_duplicates"]["count"] == len(dups) == 52
+    assert all(c["status"] == "NEEDS_PERSON" for c in dups)
+    assert d["possible_duplicates"]["clause"] == "CO-POL-014 v4.2 §5.6, p.4"

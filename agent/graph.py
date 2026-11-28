@@ -78,6 +78,7 @@ class ClaimState(TypedDict, total=False):
     entities: dict           # identifiers kept by code (claim_nos, batch_nos, ...)
     path: str | None         # "existing" (claim in the register) | "new" (not yet logged)
     register_row: dict | None  # the register claim, for the existing path
+    same_batch_claims: list | None  # every register claim on this stockist + batch, oldest first
     register: dict | None    # its status block, "as per the register extract"
     message_qty: int | None  # quantity the message gives, compared with the register
     hints: list              # e.g. "did you mean K2300830?"; hints only, never used
@@ -442,7 +443,9 @@ def existing_claim(state: ClaimState) -> dict:
     REGISTER row (its own claim date and claim type)."""
     row = state["register_row"]
     out = {"fields": _register_fields(row), "register": _register_block(row),
-           "evidence": _ev(row, REGISTER_KEYS)}
+           "evidence": _ev(row, REGISTER_KEYS),
+           "same_batch_claims": tools.claims_on.invoke({"stockist_code": row["stockist_code"],
+                                                        "batch_no": row["batch_no"]})}
     if state.get("message"):
         out["notes"] = [f"The message is about claim {row['claim_no']}, already in the register "
                         "(expiry_claims), the record of submitted claims."]
@@ -489,7 +492,9 @@ def new_claim_eligibility(state: ClaimState) -> dict:
         "claim_date": None, "claim_no": None, "source": "message",
     }
     ctx.update({"sku": sku, "expiry": batch_row["expiry_date"], "pack": sku.get("pack")})
-    return {"fields": fields, "context": ctx, "notes": notes,
+    same_batch = tools.claims_on.invoke({"stockist_code": stockist_row["stockist_code"],
+                                         "batch_no": batch_row["batch_no"]})
+    return {"fields": fields, "context": ctx, "notes": notes, "same_batch_claims": same_batch,
             "evidence": _ev(stockist_row, ("stockist_code", "stockist_name", "cnf_code"))
             + _ev(batch_row, ("batch_no", "sku_code", "mfg_date", "expiry_date"))
             + _ev(sku, ("sku_code", "product_description", "pack", "pts_inr"))}
@@ -515,8 +520,7 @@ def gather_context(state: ClaimState) -> dict:
     inv = tools.invoice.invoke({"invoice_ref": f.get("invoice_ref")})
     packs, packs_ev = tools.packs_invoiced.invoke({"stockist_code": f["stockist_code"],
                                                    "batch_no": f["batch_no"]})
-    earlier = [c for c in tools.claims_on.invoke({"stockist_code": f["stockist_code"],
-                                                  "batch_no": f["batch_no"]}) if _before(c, f)]
+    earlier = [c for c in state["same_batch_claims"] if _before(c, f)]
     reg = state.get("register_row")
     pts = (ctx.get("sku") or {}).get("pts_inr")
     value = reg["claim_value_inr"] if reg else (round(f["qty"] * pts, 2) if pts else None)
@@ -756,6 +760,11 @@ def build_response(state: ClaimState) -> dict:
     missing = state.get("missing_fields") or []
     intake = dict(state.get("intake") or {})
     intent = intake.get("intent")
+    duplicates = None
+    if state["status"] == NEEDS_PERSON and state.get("same_batch_claims") is not None:
+        duplicates = rules.possible_duplicates(f["stockist_code"], f["batch_no"],
+                                               state["same_batch_claims"], f.get("claim_no"),
+                                               f.get("qty"))
     return {"response": {
         "flow": "claim_check" if intent in (None, "CLAIM") else "intake",
         "status": state["status"],
@@ -771,6 +780,7 @@ def build_response(state: ClaimState) -> dict:
         "missing_fields": missing,
         "ask": " ".join(ASK[m] for m in missing if m in ASK) or None,
         "hints": state.get("hints") or [],
+        "possible_duplicates": _jsonable(duplicates),  # NEEDS_PERSON: all claims on stockist + batch
         "register": state.get("register"),
         "deadline": state.get("deadline"),
         "claim_type_note": next((n for n in state.get("notes", [])
@@ -1476,6 +1486,7 @@ def run_batch(status: str = "Pending") -> dict:
             "claim_no": claim_no, "status": r["status"], "reason_codes": r["reason_codes"],
             "value_inr": r["value_inr"] or 0.0, "recommendation": r["recommendation"],
             "credit_note_days": cn.get("days"), "credit_note_overdue": bool(cn.get("late")),
+            "possible_duplicate": (r["possible_duplicates"] or {}).get("label"),
             "audit_id": r["audit_id"],
         })
 
@@ -1491,6 +1502,7 @@ def run_batch(status: str = "Pending") -> dict:
             b["count"] += 1
             b["inr"] += c["value_inr"]
     overdue = [c for c in claims if c["credit_note_overdue"]]
+    duplicates = [c for c in claims if c["possible_duplicate"]]
     usage = llm.summarise(calls)
     usage["run_seconds"] = round(time.perf_counter() - started, 3)
     return {
@@ -1508,6 +1520,10 @@ def run_batch(status: str = "Pending") -> dict:
         "credit_notes_overdue": {
             "count": len(overdue), "inr": _inr(sum(c["value_inr"] for c in overdue)),
             "limit_days": config.CREDIT_NOTE_DAYS.value, "clause": config.CREDIT_NOTE_DAYS.cite(),
+        },
+        "possible_duplicates": {  # needs a person, and other claims on the same stockist + batch
+            "count": len(duplicates), "inr": _inr(sum(c["value_inr"] for c in duplicates)),
+            "clause": config.DUPLICATE_CLAIM_CHECK.cite(),
         },
         "notes": ["A claim with more than one failing rule is counted under each reason.",
                   "Nothing was changed: each claim is a recommendation; a person decides."],

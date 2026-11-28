@@ -215,6 +215,11 @@ SCHEME_MOQ_MONTHS = SCHEME_MOQ_LOOKBACK_MONTHS   # the previous 3 months, Annex 
 # other -A (10, 2); every -B (10, 1). And the SKU list of each circular.
 SCHEME_TERMS = {code: (SCHEME_PAID_PACKS, s.free_per_10) for code, s in SCHEME_REGISTER.items()}
 SCHEME_SKUS = {code: s.skus for code, s in SCHEME_REGISTER.items()}
+SCHEME_CIRCULARS = Policy(  # the register itself: cited when a scheme code is or is not in it
+    tuple(SCHEME_REGISTER), "scheme codes", "Annexure B", 5,
+    "Scheme circular register FY25 to FY27 (pp.5-6): circular, scheme code, SKU list, validity "
+    "and terms.",
+)
 SCHEME_CAP_PCT = Policy(  # 3.0 %, §4.4 p2: portfolio level, shown in the quarter view only
     SCHEME_CAP_PCT_OF_SALES.value * 100, "% of the quarter's primary sales value", "§4.4", 2,
     SCHEME_CAP_PCT_OF_SALES.text,

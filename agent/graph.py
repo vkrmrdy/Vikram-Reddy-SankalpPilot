@@ -462,10 +462,12 @@ def _register_block(row: dict) -> dict:
     elif row["status"] == "Pending" and row.get("claim_date"):
         age = rules.credit_note_age(row["claim_date"], None, as_of)
         block.update(days_pending=age["days"], overdue=age["late"])
+        limit = config.CREDIT_NOTE_DAYS
         text = (head + f" since {_jsonable(row['claim_date'])}: {age['days']} days at "
-                f"{_jsonable(as_of)}, " + ("over the 30-day limit; credit note overdue"
-                                           if age["late"] else "within the 30-day limit")
-                + f" ({config.CREDIT_NOTE_DAYS.cite()})")
+                f"{_jsonable(as_of)}, "
+                + (f"over the {limit.value}-day limit; credit note overdue" if age["late"]
+                   else f"within the {limit.value}-day limit")
+                + f" ({limit.cite()})")
     else:
         text = head + (f" (claimed {_jsonable(row['claim_date'])})" if row.get("claim_date") else "")
     block["text"] = text + "."

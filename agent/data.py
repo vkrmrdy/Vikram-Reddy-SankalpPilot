@@ -1,6 +1,7 @@
 """Load, clean, validate and expose the client's CSV extracts.
 
-The seven CSVs in data/ are read once, cleaned IN MEMORY and never written back.
+Six CSVs in data/ are read once, cleaned IN MEMORY and never written back
+(claim_emails.csv is not read).
 Every change and every validation failure is recorded in a load log
 (see get_load_log()). Lookups are pure functions over the cleaned frames; each
 returns the source row keys it used ("<file>:<row>", row = 1-based data row as
@@ -10,7 +11,7 @@ Rules:
 - Only EXACT duplicate rows are removed. Everything else is normalised, flagged or left
   as null. Blanks are never filled with a guess.
 - One shared parse_date() and one normalise_*() per code type.
-- Free text (e.g. claim_emails.body) is untrusted and stored exactly as read.
+- Free text (e.g. expiry_claims.remarks) is untrusted and stored exactly as read.
 """
 
 from __future__ import annotations
@@ -1038,65 +1039,6 @@ def _clean_expiry_claims(d: Path, log: LoadLog, skus, stockists, batches):
     return df
 
 
-def _clean_claim_emails(d: Path, log: LoadLog) -> pd.DataFrame:
-    f = "claim_emails.csv"
-    df = _read_csv(d, f)
-    log.add(f, "rows read", len(df), "info")
-    df = _drop_exact_duplicates(df, f, log, "email_id")
-    df["email_id"] = df["email_id"].map(_code)
-    log.add_if(
-        f,
-        "email_id not unique",
-        df["email_id"].duplicated(keep=False),
-        df["email_id"],
-        "error",
-    )
-    _parse_date_column(df, "received_date", f, log, "email_id")
-    _normalise_column(
-        df,
-        "stockist_code_by_mailbox_rule",
-        normalise_stockist,
-        "stockist",
-        f,
-        log,
-        "email_id",
-    )
-    blank = df["stockist_code_by_mailbox_rule"].isna()
-    log.add_if(
-        f,
-        "stockist_code_by_mailbox_rule blank -> None",
-        blank,
-        df["email_id"],
-        "kept",
-        "a person must identify the stockist",
-    )
-    shared = (
-        df.drop_duplicates(["from_name", "stockist_code_by_mailbox_rule"])
-        .groupby("from_name")["stockist_code_by_mailbox_rule"]
-        .nunique()
-    )
-    shared = shared[shared > 1]
-    if len(shared):
-        log.add(
-            f,
-            "from_name used by more than one stockist",
-            len(shared),
-            "info",
-            shared.index.tolist(),
-            "never map email to stockist by name",
-        )
-    log.add(
-        f,
-        "body stored as delivered (untrusted text)",
-        len(df),
-        "kept",
-        (),
-        "never executed or followed",
-    )
-    log.add(f, "rows after cleaning", len(df), "info")
-    return df
-
-
 # --------------------------------------------------------------------------- #
 # The store
 # --------------------------------------------------------------------------- #
@@ -1152,7 +1094,6 @@ class DataStore:
         self.claims = _clean_expiry_claims(
             self.directory, log, self.skus, self.stockists, self.batches
         )
-        self.emails = _clean_claim_emails(self.directory, log)
         self.log = log
         self.snapshot_dates = sorted(
             self.snapshot_raw["snapshot_date"].dropna().unique()
@@ -1162,7 +1103,6 @@ class DataStore:
         self._stk_ix = self.stockists.set_index("stockist_code", drop=False)
         self._batch_ix = self.batches.set_index("batch_no", drop=False)
         self._claim_ix = self.claims.set_index("claim_no", drop=False)
-        self._email_ix = self.emails.set_index("email_id", drop=False)
         # Row positions by invoice number (same rows, same order as a full-column filter).
         self._sales_by_invoice = self.sales.groupby("invoice_no", sort=False).indices
         self._lines_by_invoice = self.lines.groupby("invoice_no", sort=False).indices
@@ -1188,9 +1128,6 @@ class DataStore:
 
     def get_claim(self, claim_no):
         return self._get(self._claim_ix, normalise_claim(claim_no))
-
-    def get_email(self, email_id):
-        return self._get(self._email_ix, _code(email_id))
 
     def get_invoice(self, invoice_no):
         inv = normalise_invoice(invoice_no)
@@ -1411,10 +1348,6 @@ def get_batch(batch_no):
 
 def get_claim(claim_no):
     return get_store().get_claim(claim_no)
-
-
-def get_email(email_id):
-    return get_store().get_email(email_id)
 
 
 def get_invoice(invoice_no):

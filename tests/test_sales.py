@@ -899,7 +899,6 @@ def test_stockist_search_checks_every_scheme_rule():  # T18
     ("STK0007", "stockist_sales", "STOCKIST_SALES"),            # a stockist code alone
     ("  STK0007  ", "stockist_sales", "STOCKIST_SALES"),
     ("CLM-2604-04038", "claim_check", "CLAIM"),                 # a claim number alone
-    ("EML-017", "claim_check", "CLAIM"),                        # an email ID: the model reads it
     ("order summary for STK0007 PFL1301", "stockist_sales", "STOCKIST_SALES"),
 ])
 def test_everything_typed_is_read_by_the_model(text, flow, intent):

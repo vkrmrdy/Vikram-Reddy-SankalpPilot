@@ -24,14 +24,13 @@
         </p>
 
         <form id="ask-form" novalidate>
-          <label for="q">Claim number, email ID, stockist code, or your question</label>
+          <label for="q">Claim number, stockist code, or your question</label>
           <textarea id="q" rows="3" autocomplete="off" spellcheck="false"
-            placeholder="CLM-2604-04038 · EML-017 · STK0007 · order summary for STK0007 PFL1301 · or paste the stockist's email"></textarea>
+            placeholder="CLM-2604-04038 · STK0007 · order summary for STK0007 PFL1301 · or paste the stockist's message"></textarea>
 
           <div class="examples" id="examples" aria-label="Examples">
             <span class="hint">Try:</span>
             <button type="button" class="chip" data-q="CLM-2604-04038">CLM-2604-04038</button>
-            <button type="button" class="chip" data-q="EML-017">EML-017</button>
             <button type="button" class="chip" data-q="STK0007">STK0007</button>
             <button type="button" class="chip" data-q="order summary for STK0007 PFL1301">order summary for STK0007 PFL1301</button>
             <button type="button" class="chip" data-q="sales report for STK0007 batch B2430142">sales report for STK0007 batch B2430142</button>
@@ -43,10 +42,6 @@
               <div class="field">
                 <label for="stockist">Stockist code <span class="hint">if the message has none</span></label>
                 <input id="stockist" autocomplete="off" spellcheck="false" placeholder="STK0110" />
-              </div>
-              <div class="field">
-                <label for="received">Email received on <span class="hint">claims only; not the claim date</span></label>
-                <input id="received" type="date" />
               </div>
             </div>
           </details>

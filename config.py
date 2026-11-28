@@ -564,9 +564,8 @@ DATA_START = date(2024, 4, 1)  # the first invoice in primary_sales
 
 # Intake: whatever is typed or pasted must be 7 to 5,000 characters after trimming. Every
 # input goes to the model, so the minimum is the shortest ID a user types on its own
-# (STK0007, EML-017: 7 characters). The 30 sample emails are 55 to 395 characters with the
-# subject line. Shorter: "message too short to process". Longer: "message too long; paste
-# one email at a time".
+# (STK0007: 7 characters). Shorter: "message too short to process". Longer: "message too
+# long; paste one message at a time".
 INPUT_MIN_CHARS = 7
 INPUT_MAX_CHARS = 5000
 

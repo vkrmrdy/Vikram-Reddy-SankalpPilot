@@ -1,12 +1,11 @@
 // One screen for claims and stockist sales. Everything typed or clicked goes to the
 // server's model, which reads what is being asked; the result is drawn by its flow.
-// Plain JS. Every value from the server is shown as text (textContent), never as HTML: email
+// Plain JS. Every value from the server is shown as text (textContent), never as HTML: message
 // text and remarks are untrusted data.
 
 const form = document.querySelector("#ask-form");
 const qInput = document.querySelector("#q");
 const stockistInput = document.querySelector("#stockist");
-const receivedInput = document.querySelector("#received");
 const checkBtn = document.querySelector("#check-btn");
 const pendingBtn = document.querySelector("#pending-btn");
 const stateBox = document.querySelector("#state");
@@ -121,7 +120,7 @@ function showError(message) {
 }
 
 function markNeeded(missing) {
-  const map = { stockist_code: stockistInput, received_date: receivedInput };
+  const map = { stockist_code: stockistInput };
   for (const [key, input] of Object.entries(map)) {
     input.closest(".field").classList.toggle("is-needed", missing.includes(key));
   }
@@ -173,13 +172,12 @@ form.addEventListener("submit", (event) => {
   event.preventDefault();
   const question = qInput.value.trim();
   if (!question) {
-    showError("Type a claim number, an email ID, a stockist code or your question, or paste an email.");
+    showError("Type a claim number, a stockist code or your question, or paste a message.");
     qInput.focus();
     return;
   }
   const body = { question };
   if (stockistInput.value.trim()) body.stockist_code = stockistInput.value.trim().toUpperCase();
-  if (receivedInput.value) body.received_date = receivedInput.value;
   ask(body, "Reading your request…");
 });
 
@@ -226,7 +224,7 @@ function renderClaim(r) {
   // 1 decision
   const f = r.fields || {};
   const facts = [
-    ["Claim", f.claim_no || f.query_email],
+    ["Claim", f.claim_no],
     ["Stockist", f.stockist_code],
     ["Batch", f.batch_no],
     ["Qty", f.qty != null ? `${f.qty} ${f.unit || "packs"}` : null],
@@ -244,7 +242,6 @@ function renderClaim(r) {
     r.register ? el("div", { class: "register" }, withClaimLinks(r.register.text)) : null,
     r.deadline ? el("div", { class: "register" }, `Deadline: ${r.deadline.text} (${r.deadline.clause})`) : null,
     facts.length ? el("ul", { class: "facts" }, facts.map(([k, v]) => el("li", {}, `${k} `, el("b", {}, v)))) : null,
-    intake.email_received_on ? el("p", { class: "cite" }, `Email received on ${intake.email_received_on}.`) : null,
   ));
 
   // 2 checks

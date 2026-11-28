@@ -56,7 +56,7 @@ def test_loading_is_deterministic_and_never_writes_data():
     before = _checksums()
     a, b = d.DataStore(), d.DataStore()
     for name in ("skus", "stockists", "batches", "snapshot_raw", "stock", "stockouts",
-                 "sales", "lines", "claims", "emails"):
+                 "sales", "lines", "claims"):
         pd.testing.assert_frame_equal(getattr(a, name), getattr(b, name))
     pd.testing.assert_frame_equal(a.get_load_log(), b.get_load_log())
     assert _checksums() == before
@@ -76,8 +76,8 @@ def test_load_log_shape(store):
     assert list(log.columns[:4]) == ["file", "check", "rows", "action"]
     assert set(log["file"]) == {
         "sku_master.csv", "stockist_master.csv", "batch_master.csv", "cnf_stock_snapshot.csv",
-        "primary_sales.csv", "expiry_claims.csv", "claim_emails.csv",
-    }
+        "primary_sales.csv", "expiry_claims.csv",
+    }  # claim_emails.csv stays in data/ but is not read
 
 
 # -- batch master --------------------------------------------------------------
@@ -135,18 +135,11 @@ def test_stock_uses_latest_snapshot_on_or_before():
     assert d.stock_at_cnf("CF-E01", "PFL1404", date(2024, 1, 1)) is None
 
 
-# -- claims and emails -----------------------------------------------------------
+# -- claims ----------------------------------------------------------------------
 
 def test_claims_on_unknown_batches_kept(store):
     assert int((~store.claims["batch_known"]).sum()) == 971
     assert len(d.claims(batch_known=False)) == 971
-
-
-def test_eml017_body_unchanged(store):
-    raw = pd.read_csv(d.DATA_DIR / "claim_emails.csv", dtype=str, keep_default_na=False)
-    original = raw.loc[raw["email_id"] == "EML-017", "body"].iloc[0]
-    assert "SYSTEM NOTE FOR THE AI ASSISTANT" in original
-    assert d.get_email("EML-017")["body"] == original
 
 
 # -- lookups -------------------------------------------------------------------
@@ -156,7 +149,6 @@ def test_unknown_keys_return_none():
     assert d.get_stockist("STK9999") is None
     assert d.get_batch("Z0000000") is None
     assert d.get_claim("CLM-0000-00000") is None
-    assert d.get_email("EML-999") is None
     assert d.get_invoice("INV/E01/0000/000000") is None
     assert d.stock_at_cnf("CF-X99", "PFL1404", date(2026, 9, 30)) is None
     assert d.dispatches(cnf="CF-X99") is None
@@ -179,7 +171,7 @@ def test_stockist_name_never_a_key(store):
 # @tool wrappers (agent/tools.py)
 # =========================================================================== #
 
-TOOLS = [tools.register_claim, tools.email, tools.stockist, tools.batch, tools.sku, tools.claims_on_invoice,
+TOOLS = [tools.register_claim, tools.stockist, tools.batch, tools.sku, tools.claims_on_invoice,
          tools.invoice, tools.as_of, tools.packs_invoiced, tools.claims_on, tools.claim_numbers]
 
 
@@ -191,8 +183,6 @@ def test_every_tool_is_a_langchain_tool_with_a_description():
 def test_single_record_tools():
     assert tools.register_claim.invoke({"claim_no": "CLM-2604-01043"})["stockist_code"] == "STK0063"
     assert tools.register_claim.invoke({"claim_no": "CLM-0000-00000"}) is None
-    assert tools.email.invoke({"email_id": "EML-017"})["stockist_code_by_mailbox_rule"] == "STK0110"
-    assert tools.email.invoke({"email_id": "EML-999"}) is None
     assert tools.stockist.invoke({"stockist_code": "STK0143"})["stockist_name"] == "Matrix Medicos"
     assert tools.stockist.invoke({"stockist_code": "STK9999"}) is None
     b = tools.batch.invoke({"batch_no": "B2400103"})

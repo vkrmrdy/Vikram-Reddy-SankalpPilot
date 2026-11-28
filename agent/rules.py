@@ -253,11 +253,11 @@ def credit_note_age(claim_date: date, credit_note_date: date | None = None,
 # Intake: a claim named in a message (CO-POL-014 §5.2, §5.6)
 # --------------------------------------------------------------------------- #
 # The claim date is the date the complete claim WITH THE GOODS reached the C&F (§5.6
-# "receipt of the claim"; the claim_date in the register). Only a register claim has one. An email's received date
-# is not a claim date, so a claim that is not yet in the register cannot be judged on the
-# window: the tool shows the deadline instead.
+# "receipt of the claim"; the claim_date in the register). Only a register claim has one, so
+# a claim that is not yet in the register cannot be judged on the window: the tool shows the
+# deadline instead.
 
-# The email's own words -> claim type. Dates are never used to set the type.
+# The message's own words -> claim type. Dates are never used to set the type.
 CLAIM_TYPE_WORDS = {
     "Near expiry": ("near expiry", "near-expiry", "nearing expiry", "expiring", "short expiry",
                     "short-expiry", "short dated", "short-dated"),

@@ -253,11 +253,11 @@ def credit_note_age(claim_date: date, credit_note_date: date | None = None,
 # Intake: a claim named in a message (CO-POL-014 §5.2, §5.6)
 # --------------------------------------------------------------------------- #
 # The claim date is the date the complete claim WITH THE GOODS reached the C&F (§5.6
-# "receipt of the claim"; the claim_date in the register). Only a register claim has one. An email's received date
-# is not a claim date, so a claim that is not yet in the register cannot be judged on the
-# window: the tool shows the deadline instead.
+# "receipt of the claim"; the claim_date in the register). Only a register claim has one, so
+# a claim that is not yet in the register cannot be judged on the window: the tool shows the
+# deadline instead.
 
-# The email's own words -> claim type. Dates are never used to set the type.
+# The message's own words -> claim type. Dates are never used to set the type.
 CLAIM_TYPE_WORDS = {
     "Near expiry": ("near expiry", "near-expiry", "nearing expiry", "expiring", "short expiry",
                     "short-expiry", "short dated", "short-dated"),
@@ -499,8 +499,9 @@ def scheme_terms_free(paid: int, free_per_offer: int,
 
 
 def _not_in_annexure(name: str, code: str) -> dict:
+    p = cfg.SCHEME_CIRCULARS
     return _finding(name, UNKNOWN, f"Scheme code {code} is not in Annexure B; it cannot be "
-                                   "checked.", "Annexure B", 5)
+                                   "checked.", p.section, p.page)
 
 
 def moq_base(scheme_month: date, purchases: dict[str, int],
@@ -566,7 +567,8 @@ def check_scheme_terms(code: str, lines: list[dict]) -> dict:
     else:
         outcome, tail = PASS, "as the terms give"
     return _finding("terms", outcome, f"Free given {fmt_int(given)} vs {fmt_int(by_terms)} by "
-                    f"terms ({terms}: {how}); {tail}.", "Annexure B", s.page, terms=terms,
+                    f"terms ({terms}: {how}); {tail}.", cfg.SCHEME_CIRCULARS.section, s.page,
+                    terms=terms,
                     free_given=given, free_by_terms=by_terms,
                     excess=max(0, given - by_terms), lines=per_line)
 
@@ -721,8 +723,9 @@ def scheme_eligibility(sku_code: str, lines: list[dict], as_of: date,
     base = {"as_of": as_of, "sku_code": sku_code, "stock_norm": rsm_confirms_stock_norm(),
             "doc": cfg.POLICY_REF}
     if s is None:
+        q = cfg.QUARTER_END_ONLY_SINCE  # §4.2: quarter-end schemes only, listed in Annexure B
         return {**base, "verdict": NOT_ELIGIBLE, "scheme_code": None,
-                "clause": "§4.2 / Annexure B", "page": 2,
+                "clause": f"{q.section} / {cfg.SCHEME_CIRCULARS.section}", "page": q.page,
                 "text": f"{head}: {sku_code} is not on any quarter-end scheme circular "
                         "(Annexure B), so no scheme applies to it."}
     paid_per, free_per = cfg.SCHEME_TERMS[s.code]
@@ -739,7 +742,7 @@ def scheme_eligibility(sku_code: str, lines: list[dict], as_of: date,
            "average": round(b["average"], 2) if b["average"] is not None else None,
            "min_order": round(b["moq"], 1) if b["moq"] is not None else None,
            "min_packs": min_packs(b["moq"]) if b["moq"] is not None else None,
-           "clause": "Annexure B", "page": s.page, "order": None}
+           "clause": cfg.SCHEME_CIRCULARS.section, "page": s.page, "order": None}
     minimum = (f"Minimum order {fmt_dec(b['moq'], 1)} packs ({cfg.SCHEME_MOQ_MULTIPLIER.value} x "
                f"average {fmt_dec(b['average'], 2)} of {b['shown']})" if b["moq"] is not None
                else f"The minimum order cannot be worked out: purchase history starts "
@@ -888,7 +891,7 @@ SCHEME_RULE_LABEL = {
     "moq": "Minimum order",
     "terms": "Free-pack terms",
     "stockist_only": "Only to the invoiced stockist",
-    "stock_norm": "Stock norm (2.5 months)",
+    "stock_norm": f"Stock norm ({cfg.SCHEME_STOCK_NORM_MONTHS.value} months)",
     "cap": "Quarterly cap and CFO approval",
 }
 
@@ -995,6 +998,7 @@ def check_scheme_rules(stockist_code: str, lines: list[dict], rows: list[dict],
             value_below += s["free_value_inr"] or 0
         elif moq["outcome"] == UNKNOWN:
             unknown.append(f"{s['sku_code']} {s['scheme_code']} {s['dates'][0]}")
+    history = f"history before {_month_name(cfg.DATA_START)}"  # Apr 2024
     if below:
         outcome = FAIL
         reason = (f"Below the minimum order on {len(below)} of {len(schemes)} scheme orders, with "
@@ -1002,13 +1006,13 @@ def check_scheme_rules(stockist_code: str, lines: list[dict], rows: list[dict],
                   "them.")
     elif unknown:
         outcome, reason = UNKNOWN, (f"No scheme order below the minimum; {len(unknown)} cannot be "
-                                    "checked (history before Apr 2024).")
+                                    f"checked ({history}).")
     else:
         outcome = PASS
         reason = (f"All {len(schemes)} scheme orders meet the minimum order." if schemes
                   else "No scheme orders in the data.")
     if below and unknown:
-        reason += f" {len(unknown)} more cannot be checked (history before Apr 2024)."
+        reason += f" {len(unknown)} more cannot be checked ({history})."
     out.append(_rule("moq", outcome, reason, cfg.SCHEME_MOQ_MULTIPLE, below + unknown,
                      free_on_orders_below=free_below, value_on_orders_below=round(value_below, 2)))
 
@@ -1045,7 +1049,7 @@ def check_scheme_rules(stockist_code: str, lines: list[dict], rows: list[dict],
     # §4.4 and §4.3: portfolio cap per quarter; above it the CFO's approval is needed
     cap = cfg.SCHEME_CAP_PCT_OF_SALES.value
     over = []
-    for q in sorted({c[3:9] for c in codes if c in reg}):
+    for q in sorted({fy_quarter(reg[c].valid_from) for c in codes if c in reg}):
         v = quarters.get(q)
         if v and v["sales_inr"] and v["free_inr"] / v["sales_inr"] > cap:
             over.append(f"{q} {100 * v['free_inr'] / v['sales_inr']:.2f}%")

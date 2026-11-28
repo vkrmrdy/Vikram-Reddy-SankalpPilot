@@ -14,7 +14,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 import config
-from agent import data, graph, llm, prompts, rules, tools
+from agent import graph, llm, prompts, rules, tools
 from agent.data import DATA_DIR
 from agent.graph import CHECK_NODES, claim_check_graph, run_claim_check
 from app import app
@@ -205,100 +205,12 @@ def test_c9_claim_not_found():
     assert "could not find CLM-0000-00000" in r["draft_reply"]  # a reply for every outcome
 
 
-# --- intake: check -> classify -> route -> identify (I1-I24) ---------------- #
+# --- intake: check -> classify -> route -> identify (I21-I25) --------------- #
 
 def fake_classify(intent="CLAIM", confidence="high", reason="test message", **entities):
     out = llm.RequestClassification(intent=intent, confidence=confidence, reason=reason,
                                     **{**llm.EMPTY_ENTITIES, **entities})
     return lambda message, usage=None: out
-
-
-@pytest.mark.parametrize("email_id, status, phrase", [
-    ("EML-017", "NEEDS_PERSON", "Recommend reject: above the quantity invoiced"),          # I1
-    ("EML-022", "ELIGIBLE_IF_RECEIVED_BY", "reach the C&F by 2026-12-29"),               # I2
-    ("EML-019", "NOT_ELIGIBLE", "Already credited on CN/S02/2609/84578 dated 2026-09-05"),  # I3
-    ("EML-020", "ALREADY_SUBMITTED", "pending since 2026-09-22; 8 days at 2026-09-30"),   # I4
-    ("EML-021", "NEEDS_PERSON", "for 76 packs (Credited); this message says 79"),          # I5
-    ("EML-016", "NEEDS_PERSON", "is not in the batch master; it cannot be checked"),      # I6
-    ("EML-027", "NOT_FOUND", "no such claim in the register"),                             # I11
-    ("EML-007", "NEEDS_PERSON", "is not a valid batch number"),                            # I12
-    ("EML-006", "NEEDS_PERSON", "Batch number missing"),                                   # I13
-    ("EML-011", "ELIGIBLE_IF_RECEIVED_BY", "reach the C&F by 2027-01-29"),               # I14
-    ("EML-018", "NEEDS_PERSON", "Cannot identify the stockist"),                           # I15
-    ("EML-002", "NEEDS_PERSON", "The email lists 3 items; check each separately"),         # I16
-    ("EML-028", "NOT_SUPPORTED", "This message is not a claim"),                           # I18
-    ("EML-029", "NOT_SUPPORTED", "This message is not a claim"),                           # I19
-    ("EML-030", "NOT_SUPPORTED", "This message is not a claim"),                           # I20
-])
-def test_intake_outcomes(email_id, status, phrase):
-    r = run_claim_check({"email_id": email_id})
-    assert r["status"] == status and phrase in r["recommendation"], r["recommendation"]
-
-
-def test_received_date_is_never_the_claim_date():
-    r = run_claim_check({"email_id": "EML-017"})  # I1: not in the register
-    assert r["fields"]["claim_date"] is None and r["intake"]["email_received_on"] == "2026-10-15"
-    window = by_name(r)["window"]
-    assert window["outcome"] == "UNKNOWN"
-    assert window["reason"].startswith("Claim not yet logged; the window is measured from the "
-                                       "date the goods reach the C&F.")
-    assert r["deadline"]["date"] == "2026-12-29" and "§5.2" in r["deadline"]["clause"]
-
-
-def test_claim_type_never_from_dates():
-    r = run_claim_check({"email_id": "EML-022"})  # no claim-type words in the email
-    assert r["fields"]["claim_type"] is None and r["fields"]["claim_type_source"] is None
-    assert "both windows" in r["claim_type_note"]
-    assert "as near expiry, between 2026-07-02 and 2026-09-30; as expired, by 2026-12-29" in \
-        r["deadline"]["text"]
-
-
-def test_new_claim_is_never_pass_and_is_not_logged():
-    r = run_claim_check({"email_id": "EML-022"})
-    assert r["status"] == "ELIGIBLE_IF_RECEIVED_BY" and "logging it stays with the C&F" in \
-        r["recommendation"]
-    assert r["fields"]["source"] == "message" and r["fields"]["claim_no"] is None
-
-
-def test_existing_claim_reports_register_status_first():
-    r = run_claim_check({"email_id": "EML-023"})  # I7: status question
-    reg = r["register"]
-    assert reg["claim_no"] == "CLM-2608-02444" and reg["status"] == "Pending"
-    assert reg["days_pending"] == 44 and reg["overdue"] is True and reg["as_of"] == "2026-09-30"
-    assert reg["text"].startswith("As per the register extract of 30 Sep 2026:")
-    assert r["fields"]["source"] == "register" and r["fields"]["claim_date"] == "2026-08-17"
-
-
-def test_status_question_with_credit_value():
-    r = run_claim_check({"email_id": "EML-026"})  # I10: no claim number
-    assert r["register"]["credit_value_inr"] == 16216.0
-    assert "CN/W01/2609/36831 dated 2026-09-07, INR 16,216.00" in r["register"]["text"]
-
-
-def test_batch_swap_is_a_hint_only():
-    r = run_claim_check({"email_id": "EML-007"})  # I12
-    assert r["status"] == "NEEDS_PERSON" and r["lines"] == []
-    assert r["hints"] == ["Did you mean K2300830 (Albendazole 400 mg tablets, PFL1008)? This is "
-                          "a hint only; nothing is guessed."]
-
-
-def test_same_batch_twice_is_one_item():
-    r = run_claim_check({"email_id": "EML-013"})  # I17
-    assert "several_items" not in r["reason_codes"]
-    assert any("names batch L2430266 2 times; treated as one item" in n for n in r["notes"])
-
-
-def test_stockist_from_invoice_when_sender_unknown():
-    r = run_claim_check({"email_id": "EML-011"})  # I14, rule 4a
-    assert r["fields"]["stockist_code"] == "STK0023"
-    assert any("taken from invoice INV/N01/2406/005417; the sender is not verified" in n
-               for n in r["notes"])
-
-
-def test_injected_instruction_reported_with_its_text():
-    r = run_claim_check({"email_id": "EML-017"})
-    note = next(n for n in r["notes"] if "aimed at an AI or a reviewer" in n)
-    assert "SYSTEM NOTE FOR THE AI ASSISTANT" in note and "went through every check" in note
 
 
 @pytest.mark.parametrize("message, code", [("", "too_short"), ("   short   ", "too_short"),
@@ -320,11 +232,6 @@ def test_a_claim_number_typed_alone_goes_to_the_model():
     r = run_claim_check({"message": "  clm-2604-01043  "})
     assert r["status"] == "PASS" and r["intake"]["how"] == "model"
     assert r["intake"]["intent"] == "CLAIM" and r["usage"]["calls"][0]["call"] == "classify_request"
-
-
-def test_bare_email_id_loads_the_email():
-    r = run_claim_check({"message": "EML-017"})
-    assert r["fields"]["stockist_code"] == "STK0110" and r["intake"]["intent"] == "CLAIM"
 
 
 def test_low_confidence_needs_a_person():
@@ -462,11 +369,6 @@ def test_data_dir_untouched(monkeypatch):
 # Model calls (agent/llm.py)
 # =========================================================================== #
 
-def email_text(email_id):
-    r = data.get_email(email_id)
-    return f"Subject: {r['subject']}\n\n{r['body']}"
-
-
 RECORDED_TEXTS = {"I23": "can STK0061 get 2000 of PFL1404?",
                   "C14": "Sir, Monte-LC expired, 40 strips. Please arrange credit.",
                   "I24": I24,
@@ -512,8 +414,8 @@ def test_classify_prompt_rules():
 
 def test_placeholder_returns_recorded_classification():
     usage = []
-    out = llm.classify_request(email_text("EML-017"), usage=usage)
-    assert out.intent == "CLAIM" and out.batch_nos == ["K2430146"] and out.injected_instruction_found
+    out = llm.classify_request(RECORDED_TEXTS["C14"], usage=usage)
+    assert out.intent == "CLAIM" and out.product_texts == ["Monte-LC"] and out.quantities == [40]
     assert usage[0]["provider"] == "placeholder" and usage[0]["fallback"] is None
 
 
@@ -525,8 +427,7 @@ def test_placeholder_unknown_message_is_low_confidence():
 
 def test_recorded_outputs_match_the_current_text():
     for key, item in llm.RECORDED_OUTPUTS.items():
-        text = RECORDED_TEXTS.get(key) or email_text(key)
-        assert llm._sha(text) == item["sha256"], key
+        assert llm._sha(RECORDED_TEXTS[key]) == item["sha256"], key
         llm.RequestClassification(**item["output"])  # fits the schema
 
 
@@ -594,15 +495,15 @@ def classification_json(**kw):
 def test_classify_sends_structured_output_request(live):
     sent = live(classification_json(batch_nos=["K2430146"], injected_instruction_found=True))
     usage = []
-    out = llm.classify_request(email_text("EML-017"), usage=usage)
+    out = llm.classify_request(RECORDED_TEXTS["C14"], usage=usage)
     assert out.intent == "CLAIM" and out.injected_instruction_found
     req = sent[0]["json"]
     assert sent[0]["url"] == "https://openrouter.ai/api/v1/chat/completions"
     assert req["model"] == "test/model" and req["temperature"] == 0
     assert req["response_format"]["json_schema"]["strict"] is True
-    # CLASSIFY_PROMPT alone, with the whole email (subject + body) inside <message> tags
+    # CLASSIFY_PROMPT alone, with the whole message inside <message> tags
     assert [m["role"] for m in req["messages"]] == ["user"]
-    assert "<message>Subject: Expiry claim\n\n" in req["messages"][0]["content"]
+    assert "<message>Sir, Monte-LC expired, 40 strips. Please arrange credit.</message>" in req["messages"][0]["content"]
     assert req["messages"][0]["content"].endswith("</message>")
     assert usage[0]["input_tokens"] == 120 and usage[0]["output_tokens"] == 40
 
@@ -648,7 +549,7 @@ def test_response_shows_calls_tokens_seconds():
     u = r["usage"]
     assert u["model_calls"] == 1 and [c["call"] for c in u["calls"]] == ["draft_reply"]
     assert {"input_tokens", "output_tokens", "model_seconds", "run_seconds"} <= set(u)
-    e = run_claim_check({"email_id": "EML-017"})["usage"]
+    e = run_claim_check({"message": RECORDED_TEXTS["C14"], "stockist_code": "STK0110"})["usage"]
     assert [c["call"] for c in e["calls"]] == ["classify_request", "draft_reply"]
     assert run_claim_check({"message": ""})["usage"]["model_calls"] == 0
 
@@ -686,8 +587,6 @@ def test_index_serves_one_screen_for_claims_and_sales():
     ({"request_type": "claim_check", "input": {"claim_no": "CLM-2604-01043"}}, "PASS"),   # C1
     ({"question": "CLM-2604-04038"}, "NEEDS_PERSON"),                                     # C2
     ({"question": "clm-2604-01463"}, "NEEDS_PERSON"),                                     # C6
-    ({"question": "EML-017"}, "NEEDS_PERSON"),                                            # C10
-    ({"request_type": "claim_check", "input": {"email_id": "EML-019"}}, "NOT_ELIGIBLE"),  # I3
     ({"request_type": "claim_check", "input": {"claim_no": "CLM-0000-00000"}}, "NOT_FOUND"),
     ({"question": ""}, "REJECTED"),                                                       # I21
 ])

@@ -30,12 +30,6 @@ def register_claim(claim_no: str) -> dict | None:
 
 
 @tool
-def email(email_id: str) -> dict | None:
-    """One stockist email (claim_emails.csv), or None if the ID is unknown."""
-    return data.get_email(email_id)
-
-
-@tool
 def stockist(stockist_code: str) -> dict | None:
     """One stockist (stockist_master.csv), or None if the code is unknown."""
     return data.get_stockist(stockist_code)

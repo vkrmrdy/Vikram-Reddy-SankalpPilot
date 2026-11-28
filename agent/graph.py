@@ -13,7 +13,7 @@ classify_request -> [STOCKIST_SALES] -> stockist_sales: runs the stockist_sales 
 Every input is first checked, then classified, then routed; a claim's eligibility is checked
 only after the claim is identified. expiry_claims.csv (the register) is the record of
 submitted claims. The claim date is the date the goods reached the C&F, which only a register
-claim has; an email's received date is never used as a claim date.
+claim has.
 
 The tool only CHECKS eligibility. It never creates, logs, edits or closes a claim, never
 raises a credit note, never sends a reply and never writes to data/ or SAP. Every outcome is
@@ -69,13 +69,10 @@ ASK = {
 # --------------------------------------------------------------------------- #
 
 class ClaimState(TypedDict, total=False):
-    request: dict            # raw input: {claim_no} | {email_id[, stockist_code]} |
-                             # {message[, stockist_code, received_date]}; batch: True when
-                             # run by the pending-claims batch (no draft reply)
-    message: str | None      # the text read (email: subject + body); data, never instructions
-    email_row: dict | None
-    email_stockist: str | None  # sender: mailbox rule, else the code the user entered
-    received_date: date | None  # when the email arrived; shown only, never a claim date
+    request: dict            # raw input: {claim_no} | {message[, stockist_code]};
+                             # batch: True when run by the pending-claims batch (no draft reply)
+    message: str | None      # the text read; data, never instructions
+    entered_stockist: str | None  # the stockist code the user entered
     intake: dict             # how the input was understood: intent, confidence, reason, how
     extracted: dict | None   # the model's classification, before code validates it
     entities: dict           # identifiers kept by code (claim_nos, batch_nos, ...)
@@ -154,7 +151,6 @@ REGISTER_KEYS = ("claim_no", "claim_date", "stockist_code", "batch_no", "qty_cla
                  "claim_type", "original_invoice_ref", "status", "credit_note_no",
                  "credit_note_date", "claim_value_inr")
 CLAIM_ID = re.compile(PATTERNS["claim"].pattern)
-EMAIL_ID = re.compile(r"EML-\d{3}")
 BATCH_IN_TEXT = re.compile(r"\b" + PATTERNS["batch"].pattern + r"\b")
 SKU_IN_TEXT = re.compile(r"\b" + PATTERNS["sku"].pattern + r"\b")
 RESEND = re.compile(r"\b(resend\w*|re-send\w*|sending again|again)\b", re.IGNORECASE)
@@ -163,56 +159,27 @@ OTHER_PARTY = re.compile(r"\bsub[- ]?stockists?\b|\bon behalf of\b", re.IGNORECA
 
 
 # --------------------------------------------------------------------------- #
-# 1 check_input (code): length, bare ids, load an email
+# 1 check_input (code): length
 # --------------------------------------------------------------------------- #
-
-def _load_email(email_id: str, entered: str | None) -> dict:
-    row = tools.email.invoke({"email_id": email_id})
-    if row is None:
-        return _stop(NOT_FOUND, f"Email {email_id} is not in claim_emails.", "not_found")
-    mailbox = row["stockist_code_by_mailbox_rule"]
-    notes = []
-    if mailbox and entered and entered != mailbox:
-        notes.append(f"Stockist entered ({entered}) differs from the mailbox rule ({mailbox}); "
-                     "the mailbox rule is used.")
-    elif entered and not mailbox:
-        notes.append(f"Stockist {entered} entered by the user; the email has no mailbox-rule code.")
-    text = f"Subject: {row['subject']}\n\n{row['body']}" if row.get("subject") else row["body"]
-    return {"email_row": row, "message": text, "email_stockist": mailbox or entered,
-            "received_date": row["received_date"], "notes": notes,
-            "evidence": _ev(row, ("email_id", "received_date", "from_name",
-                                  "stockist_code_by_mailbox_rule"))}
-
 
 def check_input(state: ClaimState) -> dict:
     """Trim; reject empty, too short or too long. Everything typed goes to the model, which
-    reads what is being asked; an email ID is only looked up so the model reads that email.
-    The structured {claim_no} input (API, pending-claims batch) is the one route without it."""
+    reads what is being asked. The structured {claim_no} input (API, pending-claims batch) is
+    the one route without it."""
     req = state["request"]
     entered = normalise_stockist(req.get("stockist_code"))
     if req.get("claim_no"):
         return {"intake": {"how": "code: claim number given", "intent": "CLAIM"},
                 "entities": {"claim_nos": [str(req["claim_no"]).strip().upper()]},
-                "email_stockist": entered}
-    if req.get("email_id"):
-        out = _load_email(str(req["email_id"]).strip().upper(), entered)
-    else:
-        out = {"message": str(req.get("message") or req.get("email_text") or ""),
-               "email_stockist": entered, "received_date": _to_date(req.get("received_date"))}
-    if out.get("status"):
-        return out
-    text = out["message"].strip()
-    if EMAIL_ID.fullmatch(text.upper()):  # an email ID: the model reads that email's text
-        out = _load_email(text.upper(), entered)
-        if out.get("status"):
-            return out
-        text = out["message"].strip()
+                "entered_stockist": entered}
+    text = str(req.get("message") or "").strip()
+    out = {"message": text, "entered_stockist": entered}
     if len(text) < config.INPUT_MIN_CHARS:
         return {**out, **_stop(REJECTED, "Message too short to process.", "too_short")}
     if len(text) > config.INPUT_MAX_CHARS:
-        return {**out, **_stop(REJECTED, "Message too long; paste one email at a time.",
+        return {**out, **_stop(REJECTED, "Message too long; paste one message at a time.",
                                "too_long")}
-    return {**out, "message": text}
+    return out
 
 
 # --------------------------------------------------------------------------- #
@@ -301,11 +268,9 @@ def not_supported(state: ClaimState) -> dict:
 def _stockist_candidates(state: ClaimState, e: dict) -> tuple[list, list[str]]:
     """(code, where it came from) for every stockist the input names, plus notes."""
     cands = []
-    sender = state.get("email_stockist")
+    sender = state.get("entered_stockist")
     if sender:
-        where = "mailbox rule" if (state.get("email_row") or {}).get(
-            "stockist_code_by_mailbox_rule") == sender else "entered by the user"
-        cands.append((sender, where))
+        cands.append((sender, "entered by the user"))
     for s in e.get("stockist_codes", []):
         cands.append((s, "the message"))
     for ref in e.get("invoice_refs", []):
@@ -316,8 +281,7 @@ def _stockist_candidates(state: ClaimState, e: dict) -> tuple[list, list[str]]:
     if cands and all(w.startswith("invoice") for _, w in cands):
         code, where = cands[0]
         name = (tools.stockist.invoke({"stockist_code": code}) or {}).get("stockist_name")
-        notes.append(f"Stockist {code} ({name}) taken from {where}; the sender is not verified "
-                     "(no mailbox-rule code).")
+        notes.append(f"Stockist {code} ({name}) taken from {where}; the sender is not verified.")
     return cands, notes
 
 
@@ -348,14 +312,14 @@ def identify_claim(state: ClaimState) -> dict:
         if row is None:
             return _stop(NOT_FOUND, f"Claim {claim_nos[0]}: no such claim in the register "
                                     "(expiry_claims).", "not_found")
-        sender = state.get("email_stockist")
+        sender = state.get("entered_stockist")
         if sender and row["stockist_code"] != sender:
             return _stop(NEEDS_PERSON, f"Claim {claim_nos[0]} belongs to {row['stockist_code']}, "
                                        f"but the message is from {sender}; a person checks before "
                                        "replying.", "other_stockist")
         return {"register_row": row, "path": "existing", "message_qty": qty}
 
-    # b) stockist: mailbox rule / entered, the message, or an invoice it quotes
+    # b) stockist: entered by the user, the message, or an invoice it quotes
     cands, stk_notes = _stockist_candidates(state, e)
     notes += stk_notes
     codes = list(dict.fromkeys(c for c, _ in cands))
@@ -372,7 +336,7 @@ def identify_claim(state: ClaimState) -> dict:
     batches = e.get("batch_nos", [])
     items = max(len(batches), e.get("distinct_item_count") or 0)
     if items > 1:
-        return {"notes": notes, **_stop(NEEDS_PERSON, f"The email lists {items} items; check "
+        return {"notes": notes, **_stop(NEEDS_PERSON, f"The message lists {items} items; check "
                                                       "each separately.", "several_items")}
     batch = batches[0] if batches else None
     if batch:
@@ -383,8 +347,8 @@ def identify_claim(state: ClaimState) -> dict:
     missing, reasons = [], []
     if not stockist:
         missing.append("stockist_code")
-        reasons.append("Cannot identify the stockist: no mailbox-rule code, stockist code or "
-                       "known invoice in the message.")
+        reasons.append("Cannot identify the stockist: no stockist code entered or in the "
+                       "message, and no known invoice in the message.")
     if not batch:
         missing.append("batch_no")
         reasons.append("Batch number missing; nothing is guessed.")
@@ -434,13 +398,12 @@ def identify_claim(state: ClaimState) -> dict:
 # 5 existing_claim and 6 new_claim_eligibility
 # --------------------------------------------------------------------------- #
 
-def _register_fields(row: dict, query_email: str | None = None) -> dict:
+def _register_fields(row: dict) -> dict:
     return {
         "stockist_code": row["stockist_code"], "batch_no": row["batch_no"],
         "qty": row["qty_claimed"], "unit": "packs",
         "invoice_ref": row["original_invoice_ref"], "claim_type": row["claim_type"],
         "claim_date": row["claim_date"], "claim_no": row["claim_no"], "source": "register",
-        "query_email": query_email,
         "claim_type_source": "register",  # register claims always keep the register's type
     }
 
@@ -462,10 +425,12 @@ def _register_block(row: dict) -> dict:
     elif row["status"] == "Pending" and row.get("claim_date"):
         age = rules.credit_note_age(row["claim_date"], None, as_of)
         block.update(days_pending=age["days"], overdue=age["late"])
+        limit = config.CREDIT_NOTE_DAYS
         text = (head + f" since {_jsonable(row['claim_date'])}: {age['days']} days at "
-                f"{_jsonable(as_of)}, " + ("over the 30-day limit; credit note overdue"
-                                           if age["late"] else "within the 30-day limit")
-                + f" ({config.CREDIT_NOTE_DAYS.cite()})")
+                f"{_jsonable(as_of)}, "
+                + (f"over the {limit.value}-day limit; credit note overdue" if age["late"]
+                   else f"within the {limit.value}-day limit")
+                + f" ({limit.cite()})")
     else:
         text = head + (f" (claimed {_jsonable(row['claim_date'])})" if row.get("claim_date") else "")
     block["text"] = text + "."
@@ -476,11 +441,9 @@ def existing_claim(state: ClaimState) -> dict:
     """The claim is in the register: report its status first, then run the checks on the
     REGISTER row (its own claim date and claim type)."""
     row = state["register_row"]
-    email_id = (state.get("email_row") or {}).get("email_id") or (
-        "pasted message" if state.get("message") else None)
-    out = {"fields": _register_fields(row, email_id), "register": _register_block(row),
+    out = {"fields": _register_fields(row), "register": _register_block(row),
            "evidence": _ev(row, REGISTER_KEYS)}
-    if email_id:
+    if state.get("message"):
         out["notes"] = [f"The message is about claim {row['claim_no']}, already in the register "
                         "(expiry_claims), the record of submitted claims."]
     stockist_row = tools.stockist.invoke({"stockist_code": row["stockist_code"]})
@@ -518,13 +481,12 @@ def new_claim_eligibility(state: ClaimState) -> dict:
     if e.get("is_resubmission"):
         notes.append("The message says it is resending a claim, but no earlier claim on this "
                      "stockist and batch was found in the register.")
-    email_id = (state.get("email_row") or {}).get("email_id") or "pasted message"
     fields = {
         "stockist_code": stockist_row["stockist_code"], "batch_no": batch_row["batch_no"],
         "qty": state["message_qty"], "unit": (e.get("units") or [None])[0],
         "invoice_ref": invoices[0] if invoices else None, "claim_type": claim_type,
         "claim_type_source": "message words" if claim_type else None,
-        "claim_date": None, "claim_no": None, "source": "message", "query_email": email_id,
+        "claim_date": None, "claim_no": None, "source": "message",
     }
     ctx.update({"sku": sku, "expiry": batch_row["expiry_date"], "pack": sku.get("pack")})
     return {"fields": fields, "context": ctx, "notes": notes,
@@ -793,8 +755,6 @@ def build_response(state: ClaimState) -> dict:
     ctx = state.get("context", {})
     missing = state.get("missing_fields") or []
     intake = dict(state.get("intake") or {})
-    if state.get("received_date"):
-        intake["email_received_on"] = _jsonable(state["received_date"])
     intent = intake.get("intent")
     return {"response": {
         "flow": "claim_check" if intent in (None, "CLAIM") else "intake",
@@ -1386,8 +1346,8 @@ def stockist_sales(state: ClaimState) -> dict:
     No claim node runs."""
     e = state.get("entities") or {}
     stockists = list(e.get("stockist_codes") or [])
-    if state.get("email_stockist") and state["email_stockist"] not in stockists:
-        stockists.append(state["email_stockist"])
+    if state.get("entered_stockist") and state["entered_stockist"] not in stockists:
+        stockists.append(state["entered_stockist"])
     request = {"stockist_codes": stockists, "batch_nos": e.get("batch_nos") or [],
                "sku_codes": e.get("sku_codes") or [], "product_texts": e.get("product_texts") or [],
                "intake": state.get("intake")}
@@ -1457,13 +1417,13 @@ def build_claim_check_graph():
 
 claim_check_graph = build_claim_check_graph()
 
-INPUT_KEYS = ("claim_no", "email_id", "message", "email_text", "stockist_code", "received_date")
+INPUT_KEYS = ("claim_no", "message", "stockist_code")
 
 
 def run_claim_check(request: dict) -> dict:
     """Validate the input shape, run the graph, return the §7 response."""
-    if not any(k in request for k in ("claim_no", "email_id", "message", "email_text")):
-        raise ValueError("Give one of claim_no, email_id, or message (+ stockist_code).")
+    if not any(k in request for k in ("claim_no", "message")):
+        raise ValueError("Give one of claim_no or message (+ stockist_code).")
     started = time.perf_counter()
     final = claim_check_graph.invoke({"request": dict(request)})
     resp = final["response"]
@@ -1561,12 +1521,11 @@ def run_batch(status: str = "Pending") -> dict:
 # --------------------------------------------------------------------------- #
 # Accepted bodies:
 #   {"request_type": "claim_check", "input": {"claim_no": ...}}
-#   {"request_type": "claim_check", "input": {"email_id": ...[, "stockist_code": ...]}}
-#   {"request_type": "claim_check", "input": {"message": ...[, "stockist_code", "received_date"]}}
+#   {"request_type": "claim_check", "input": {"message": ...[, "stockist_code": ...]}}
 #   {"request_type": "claim_check", "input": {"status": "Pending"}}  -> batch summary
 #   {"request_type": "stockist_sales", "input": {"stockist_code"[, "batch_no", "sku_code",
 #                                                "start", "end"]}}     -> sales report
-#   {"question": "<claim number, email ID, or a pasted message>"[, "stockist_code", ...]}
+#   {"question": "<claim number, stockist code, or a pasted message>"[, "stockist_code"]}
 # A question goes through check_input -> classify_request -> route (a bare claim number
 # needs no model); the classifier's intent picks the claim check or the sales report.
 
@@ -1596,7 +1555,7 @@ def handle_ask(body: dict) -> dict:
             raise ValueError(f"Unknown input fields {sorted(unknown)}; use {INPUT_KEYS} or status.")
         return {"request_type": rtype, **run_claim_check(inp)}
     if "question" in body:
-        extra = {k: body[k] for k in ("stockist_code", "received_date") if body.get(k)}
+        extra = {k: body[k] for k in ("stockist_code",) if body.get(k)}
         return {"request_type": rtype,
                 **run_claim_check({"message": str(body["question"] or ""), **extra})}
     raise ValueError('Send {"request_type": "claim_check", "input": {...}} or {"question": "..."}.')

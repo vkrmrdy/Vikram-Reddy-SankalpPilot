@@ -7,7 +7,7 @@ import pytest
 from langchain_core.tools import BaseTool
 
 import config as cfg
-from agent import data, tools
+from agent import data, rules, tools
 from agent.rules import (
     FAIL, NOT_FOUND, PASS, REJECTED, UNKNOWN,
     batch_not_invoiced_note, check_sales_inputs, check_scheme_moq, check_scheme_terms,
@@ -42,6 +42,14 @@ def test_scheme_terms_from_annexure_b():
                if k.endswith("-A") and k not in ("QS-FY25Q1-A", "QS-FY25Q2-A"))
     assert all(v == (10, 1) for k, v in t.items() if k.endswith("-B"))
     assert "PFL1301" in cfg.SCHEME_SKUS["QS-FY27Q2-A"] and "PFL1301" not in cfg.SCHEME_SKUS["QS-FY27Q2-B"]
+
+
+def test_scheme_register_is_cited_from_config():
+    p = cfg.SCHEME_CIRCULARS
+    assert p.cite() == "CO-POL-014 v4.2 Annexure B, p.5" and set(p.value) == set(cfg.SCHEME_REGISTER)
+    # the quarter of each scheme code is its circular's Indian FY quarter
+    assert all(code[3:9] == rules.fy_quarter(s.valid_from) for code, s in cfg.SCHEME_REGISTER.items())
+    assert rules.SCHEME_RULE_LABEL["stock_norm"] == "Stock norm (2.5 months)"
 
 
 def test_scheme_codes_in_the_data_are_all_in_annexure_b():
@@ -891,7 +899,6 @@ def test_stockist_search_checks_every_scheme_rule():  # T18
     ("STK0007", "stockist_sales", "STOCKIST_SALES"),            # a stockist code alone
     ("  STK0007  ", "stockist_sales", "STOCKIST_SALES"),
     ("CLM-2604-04038", "claim_check", "CLAIM"),                 # a claim number alone
-    ("EML-017", "claim_check", "CLAIM"),                        # an email ID: the model reads it
     ("order summary for STK0007 PFL1301", "stockist_sales", "STOCKIST_SALES"),
 ])
 def test_everything_typed_is_read_by_the_model(text, flow, intent):

@@ -215,6 +215,11 @@ SCHEME_MOQ_MONTHS = SCHEME_MOQ_LOOKBACK_MONTHS   # the previous 3 months, Annex 
 # other -A (10, 2); every -B (10, 1). And the SKU list of each circular.
 SCHEME_TERMS = {code: (SCHEME_PAID_PACKS, s.free_per_10) for code, s in SCHEME_REGISTER.items()}
 SCHEME_SKUS = {code: s.skus for code, s in SCHEME_REGISTER.items()}
+SCHEME_CIRCULARS = Policy(  # the register itself: cited when a scheme code is or is not in it
+    tuple(SCHEME_REGISTER), "scheme codes", "Annexure B", 5,
+    "Scheme circular register FY25 to FY27 (pp.5-6): circular, scheme code, SKU list, validity "
+    "and terms.",
+)
 SCHEME_CAP_PCT = Policy(  # 3.0 %, §4.4 p2: portfolio level, shown in the quarter view only
     SCHEME_CAP_PCT_OF_SALES.value * 100, "% of the quarter's primary sales value", "§4.4", 2,
     SCHEME_CAP_PCT_OF_SALES.text,
@@ -559,9 +564,8 @@ DATA_START = date(2024, 4, 1)  # the first invoice in primary_sales
 
 # Intake: whatever is typed or pasted must be 7 to 5,000 characters after trimming. Every
 # input goes to the model, so the minimum is the shortest ID a user types on its own
-# (STK0007, EML-017: 7 characters). The 30 sample emails are 55 to 395 characters with the
-# subject line. Shorter: "message too short to process". Longer: "message too long; paste
-# one email at a time".
+# (STK0007: 7 characters). Shorter: "message too short to process". Longer: "message too
+# long; paste one message at a time".
 INPUT_MIN_CHARS = 7
 INPUT_MAX_CHARS = 5000
 

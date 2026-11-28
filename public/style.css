@@ -276,6 +276,15 @@ h3 { font-size: 0.95rem; margin: 14px 0 6px; }
 .months { margin: 2px 0; font-size: 0.88rem; overflow-wrap: anywhere; }
 tr.total td { font-weight: 700; border-top: 2px solid var(--border); }
 .register p { margin: 4px 0 0; }
+/* possible duplicate claims: same stockist + batch (needs a person) */
+.dups { background: var(--hold-bg); border: 1px solid var(--hold); border-radius: 8px; padding: 10px 12px; margin: 10px 0 0; }
+.dups-head { margin: 0 0 6px; font-weight: 700; color: var(--hold); }
+.dups ul { margin: 0 0 6px; padding-left: 18px; }
+.dups li { margin: 2px 0; overflow-wrap: anywhere; }
+.dups .same-qty { font-weight: 600; color: var(--hold); }
+.dups .nw { white-space: nowrap; }
+.dups .cite { margin: 0; }
+.dup-tag { color: var(--hold); font-size: 0.82rem; font-weight: 600; margin-top: 2px; }
 .headline { margin: 0; overflow-wrap: anywhere; }
 td.code { white-space: nowrap; overflow-wrap: normal; }  /* SKU, claim and batch codes never break */
 

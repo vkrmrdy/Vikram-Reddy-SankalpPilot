@@ -129,6 +129,7 @@ def _claim_rows(pos) -> list[dict]:
             "status": r["status"],
             "original_invoice_ref": r["original_invoice_ref"]
             if pd.notna(r["original_invoice_ref"]) else None,
+            "credit_note_no": r["credit_note_no"] if pd.notna(r["credit_note_no"]) else None,
             "evidence": [r["_ref"]],
         })
     return sorted(out, key=lambda c: (c["claim_date"] or date.min, c["claim_no"]))

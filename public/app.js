@@ -237,6 +237,7 @@ function renderClaim(r) {
     el("span", { class: `badge badge-${r.status}` }, statusLabel(r)),
     el("p", { class: "recommendation" }, withClaimLinks(r.recommendation || "")),
     el("p", { class: "decided-by" }, `Decided by: ${r.decided_by || "Commercial Finance"}`),
+    r.possible_duplicates ? duplicatesBox(r.possible_duplicates) : null,
     r.ask ? el("div", { class: "ask", role: "alert" }, r.ask) : null,
     (r.hints || []).map((h) => el("div", { class: "ask" }, h)),
     r.register ? el("div", { class: "register" }, withClaimLinks(r.register.text)) : null,
@@ -279,6 +280,20 @@ function renderClaim(r) {
 
   // 6 footer
   resultBox.append(footer(r.usage, r.audit_id));
+}
+
+// Needs a person, and the stockist has other claims on the same batch: list every one (earlier
+// and later), this claim in bold, same quantity marked. A fact for the person; no verdict.
+function duplicatesBox(d) {
+  return el("div", { class: "dups", role: "note" },
+    el("p", { class: "dups-head" }, d.heading),
+    el("ul", {}, d.claims.map((c) => el("li", {},
+      c.this_claim ? el("b", {}, `${c.claim_no} (this claim)`) : withClaimLinks(c.claim_no),
+      // each fact on one line: a date or credit note number never breaks
+      ...[c.claim_date || "date not known", `${n(c.qty_claimed)} packs`, c.status || "status not known",
+        c.credit_note_no].filter(Boolean).flatMap((x) => [" · ", el("span", { class: "nw" }, x)]),
+      c.same_qty ? el("span", { class: "same-qty" }, " · same quantity as this claim") : null))),
+    el("p", { class: "cite" }, `${d.source} asks for this check but does not say when two claims are the same goods; a person decides.`));
 }
 
 // One check as a row: icon, name, outcome, reason, clause and page. extra: more lines under it.
@@ -348,7 +363,9 @@ function renderBatch(r) {
       kpi("Pass", String(s.PASS?.count ?? 0), inr.format(s.PASS?.inr ?? 0)),
       kpi("Needs a person", String(s.NEEDS_PERSON?.count ?? 0), inr.format(s.NEEDS_PERSON?.inr ?? 0)),
       kpi("Credit note overdue", String(r.credit_notes_overdue.count),
-        `${inr.format(r.credit_notes_overdue.inr)} · over ${r.credit_notes_overdue.limit_days} days`)),
+        `${inr.format(r.credit_notes_overdue.inr)} · over ${r.credit_notes_overdue.limit_days} days`),
+      r.possible_duplicates ? kpi("Possible duplicates", String(r.possible_duplicates.count),
+        `${inr.format(r.possible_duplicates.inr)} · needs a person`) : null),
     el("p", { class: "decided-by" }, `Decided by: ${r.decided_by}`),
     el("p", { class: "cite" }, (r.notes || []).join(" "))));
 
@@ -376,7 +393,8 @@ function renderBatch(r) {
           el("span", { class: `mini-badge badge-${c.status}` }, statusLabel(c))),
         el("td", { "data-label": "Reasons" },
           c.reason_codes.length ? c.reason_codes.map((k) => labels[k] || k).join("; ") : "—",
-          c.credit_note_overdue ? el("div", { class: "cite" }, `Credit note overdue: ${c.credit_note_days} days`) : null),
+          c.credit_note_overdue ? el("div", { class: "cite" }, `Credit note overdue: ${c.credit_note_days} days`) : null,
+          c.possible_duplicate ? el("div", { class: "dup-tag" }, c.possible_duplicate) : null),
         el("td", { "data-label": "INR", class: "num" }, inr.format(c.value_inr)))));
   };
   const filters = el("div", { class: "filters", role: "group", "aria-label": "Filter claims" });

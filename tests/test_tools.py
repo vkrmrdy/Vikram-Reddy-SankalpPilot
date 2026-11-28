@@ -214,6 +214,7 @@ def test_claims_on_oldest_first():
     claims = tools.claims_on.invoke({"stockist_code": "STK0103", "batch_no": "D2400104"})
     assert [c["claim_no"] for c in claims] == ["CLM-2603-01120", "CLM-2604-01463", "CLM-2605-04451"]
     assert claims[0]["evidence"][0].startswith("expiry_claims.csv:")
+    assert claims[0]["credit_note_no"] == "CN/S01/2605/37528" and claims[2]["credit_note_no"] is None
 
 
 def test_indexed_tools_match_a_full_column_filter(store):
